@@ -69,6 +69,9 @@ func RefreshCodexChannelCredential(ctx context.Context, channelID int, opts Code
 
 	oauthKey.AccessToken = res.AccessToken
 	oauthKey.RefreshToken = res.RefreshToken
+	if res.IDToken != "" {
+		oauthKey.IDToken = res.IDToken
+	}
 	oauthKey.LastRefresh = time.Now().Format(time.RFC3339)
 	oauthKey.Expired = res.ExpiresAt.Format(time.RFC3339)
 	if strings.TrimSpace(oauthKey.Type) == "" {
@@ -94,6 +97,7 @@ func RefreshCodexChannelCredential(ctx context.Context, channelID int, opts Code
 	if err := model.DB.Model(&model.Channel{}).Where("id = ?", ch.Id).Update("key", string(encoded)).Error; err != nil {
 		return nil, nil, err
 	}
+	syncCodexSubscriptionFromIDToken(ch.Id, oauthKey.IDToken)
 	model.BumpSyncTopic(model.SyncTopicChannels)
 
 	if opts.ResetCaches {

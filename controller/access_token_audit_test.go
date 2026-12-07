@@ -1195,6 +1195,10 @@ func TestIndependentAuditLogStores(t *testing.T) {
 					require.NoError(t, model.LOG_DB.Where("request_id = ?", "legacy-split-request").Take(&old).Error)
 					assert.Equal(t, "retained historical login", old.Content)
 				}
+				model.RecordTaskBillingLog(model.RecordTaskBillingLogParams{UserId: 1, LogType: model.LogTypeRefund, Quota: 11, CreditConsumed: 7})
+				var refund model.Log
+				require.NoError(t, model.LOG_DB.Where("type = ? AND credit_consumed = ?", model.LogTypeRefund, 7).Take(&refund).Error)
+				require.Equal(t, 11, refund.Quota)
 				require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", 1).Update("access_token", "independent-pat").Error)
 				model.RecordAuditLog(nil, model.AuditLog{ActorRole: common.RoleAdminUser, UserId: 1, Username: "independent", Category: model.AuditCategoryAccessToken, TokenRef: model.AccessTokenFingerprint("independent-pat"), Ip: "192.0.2.8", Success: false, Status: 403})
 				entries, total, err := model.GetAuditLogs(model.AuditLogFilter{UserId: 1}, 0, 20, common.RoleAdminUser)

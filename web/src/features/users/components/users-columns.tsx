@@ -185,7 +185,7 @@ export function useUsersColumns(): ColumnDef<User>[] {
       {
         id: 'quota',
         accessorKey: 'quota',
-        header: `${t('Available Balance')} (${quotaUnit})`,
+        header: `${t('Wallet balance')} (${quotaUnit})`,
         cell: ({ row }) => {
           const user = row.original
           return <UserQuotaCell remaining={user.quota} used={user.used_quota} />

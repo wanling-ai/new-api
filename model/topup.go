@@ -69,16 +69,17 @@ func topUpQuotaMaxCurrent(creditedQuota int) (int, error) {
 // settlement path repeats the same invariant with an atomic conditional
 // update, because the wallet balance can change after checkout creation.
 func ValidateTopUpQuotaCapacity(userId int, creditedQuota int) error {
-	maxCurrentQuota, err := topUpQuotaMaxCurrent(creditedQuota)
+	_, err := topUpQuotaMaxCurrent(creditedQuota)
 	if err != nil {
 		return err
 	}
 
 	var user User
-	if err := DB.Select("quota").Where("id = ?", userId).First(&user).Error; err != nil {
+	if err := DB.Select("quota", "credit_used").Where("id = ?", userId).First(&user).Error; err != nil {
 		return err
 	}
-	if user.Quota > maxCurrentQuota {
+	wallet := max(creditedQuota-max(user.CreditUsed, 0), 0)
+	if user.Quota > common.MaxWalletQuota-wallet {
 		return ErrTopUpQuotaLimitExceeded
 	}
 	return nil
@@ -143,19 +144,26 @@ func GetTopUpByTradeNo(tradeNo string) *TopUp {
 	return topUp
 }
 
+// Acquire the SQLite write lock before reading. Two deferred transactions
+// that first read the order cannot both upgrade to writers on callback replay.
+func topUpForUpdate(tx *gorm.DB, tradeNo string, order *TopUp) error {
+	query := tx.Model(&TopUp{}).Where("trade_no = ?", tradeNo).Session(&gorm.Session{})
+	if tx.Dialector.Name() == string(common.DatabaseTypeSQLite) {
+		if err := query.UpdateColumn("status", gorm.Expr("status")).Error; err != nil {
+			return err
+		}
+	}
+	return lockForUpdate(query).First(order).Error
+}
+
 func UpdatePendingTopUpStatus(tradeNo string, expectedPaymentProvider string, targetStatus string) error {
 	if tradeNo == "" {
 		return errors.New("payment order number not provided")
 	}
 
-	refCol := "`trade_no`"
-	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
-		refCol = `"trade_no"`
-	}
-
 	return DB.Transaction(func(tx *gorm.DB) error {
 		topUp := &TopUp{}
-		if err := lockForUpdate(tx).Where(refCol+" = ?", tradeNo).First(topUp).Error; err != nil {
+		if err := topUpForUpdate(tx, tradeNo, topUp); err != nil {
 			return ErrTopUpNotFound
 		}
 		if expectedPaymentProvider != "" && topUp.PaymentProvider != expectedPaymentProvider {
@@ -170,6 +178,60 @@ func UpdatePendingTopUpStatus(tradeNo string, expectedPaymentProvider string, ta
 	})
 }
 
+// complete applies the original provider's quota units for both callbacks and
+// manual completion, including orders created before credit was enabled.
+// The caller has locked the pending order within this transaction.
+func (order *TopUp) complete(tx *gorm.DB, updates map[string]any) (quota, repaid int, err error) {
+	units := decimal.NewFromInt(order.Amount)
+	switch order.PaymentProvider {
+	case PaymentProviderStripe:
+		units = decimal.NewFromFloat(order.Money).Mul(decimal.NewFromFloat(common.QuotaPerUnit))
+	case PaymentProviderCreem:
+		// Amount already contains the product quota.
+	default:
+		units = units.Mul(decimal.NewFromFloat(common.QuotaPerUnit))
+	}
+	quota, err = common.WalletQuotaFromDecimalStrict(units)
+	if err != nil || quota <= 0 {
+		return 0, 0, ErrInvalidTopUpQuota
+	}
+
+	// Epay orders record their CNY charge. Other gateways store provider-specific
+	// amounts or product units and have no CNY equivalent on the order.
+	var cashFen int64
+	if order.PaymentProvider == PaymentProviderEpay {
+		// Use the same two-decimal charge sent to Epay at checkout.
+		charge, err := decimal.NewFromString(fmt.Sprintf("%.2f", order.Money))
+		if err != nil {
+			return 0, 0, err
+		}
+		fen := charge.Shift(2).BigInt()
+		if !fen.IsInt64() || fen.Sign() < 0 {
+			return 0, 0, errors.New("invalid Epay order amount")
+		}
+		cashFen = fen.Int64()
+	}
+	settled, err := ApplyCashInflowTx(tx, FundEntry{
+		UserId: order.UserId, QuotaDelta: int64(quota), CashFen: cashFen,
+		Source: FundSourceOnlinePay, RefType: FundRefTopUp, RefId: order.TradeNo, Remark: order.PaymentMethod,
+	}, updates)
+	if err != nil {
+		return 0, 0, err
+	}
+	order.CompleteTime = common.GetTimestamp()
+	order.Status = common.TopUpStatusSuccess
+	return quota, int(settled), tx.Save(order).Error
+}
+
+func topUpCreditMessage(message *common.Message, quota, repaid int) *common.Message {
+	if repaid == 0 {
+		return message
+	}
+	return common.NewMessage("Top-up succeeded, payment amount: {{amount}}, credit repaid: {{repaid}}, added to wallet: {{wallet}}", map[string]any{
+		"amount": message.Params["amount"], "repaid": logger.FormatQuota(repaid), "wallet": logger.FormatQuota(quota - repaid),
+	})
+}
+
 // RechargeEpay 原子完成易支付订单：订单行锁、状态校验、成功更新与用户额度增加
 // 在同一个事务内完成，因此同一订单的并发/重复回调（包括多实例部署下）最多充值一次。
 // alreadyDone=true 表示订单此前已完成，本次为幂等重复回调。
@@ -179,15 +241,10 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (
 		return false, errors.New("payment order number not provided")
 	}
 
-	refCol := "`trade_no`"
-	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
-		refCol = `"trade_no"`
-	}
-
-	var quotaToAdd int
+	var quotaToAdd, repaid int
 	topUp := &TopUp{}
 	err = DB.Transaction(func(tx *gorm.DB) error {
-		if err := lockForUpdate(tx).Where(refCol+" = ?", tradeNo).First(topUp).Error; err != nil {
+		if err := topUpForUpdate(tx, tradeNo, topUp); err != nil {
 			return ErrTopUpNotFound
 		}
 		if topUp.PaymentProvider != PaymentProviderEpay {
@@ -203,19 +260,8 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (
 		if actualPaymentMethod != "" && topUp.PaymentMethod != actualPaymentMethod {
 			topUp.PaymentMethod = actualPaymentMethod
 		}
-		var quotaErr error
-		quotaToAdd, quotaErr = common.WalletQuotaFromDecimalStrict(
-			decimal.NewFromInt(topUp.Amount).Mul(decimal.NewFromFloat(common.QuotaPerUnit)),
-		)
-		if quotaErr != nil || quotaToAdd <= 0 {
-			return ErrInvalidTopUpQuota
-		}
-		topUp.CompleteTime = common.GetTimestamp()
-		topUp.Status = common.TopUpStatusSuccess
-		if err := tx.Save(topUp).Error; err != nil {
-			return err
-		}
-		return creditTopUpQuota(tx, topUp.UserId, quotaToAdd, nil)
+		quotaToAdd, repaid, err = topUp.complete(tx, nil)
+		return err
 	})
 	if err != nil {
 		if !errors.Is(err, ErrTopUpNotFound) && !errors.Is(err, ErrPaymentMethodMismatch) && !errors.Is(err, ErrTopUpStatusInvalid) {
@@ -226,10 +272,11 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (
 	if alreadyDone {
 		return true, nil
 	}
-	syncCreditUserQuotaCache(topUp.UserId, quotaToAdd, common.LogText("epay topup"))
+	syncCreditUserQuotaCache(topUp.UserId, quotaToAdd-repaid, common.LogText("epay topup"))
 
 	common.SysLog(common.LogText("Epay top-up succeeded trade_no=%s user_id=%d quota_to_add=%d money=%.2f", topUp.TradeNo, topUp.UserId, quotaToAdd, topUp.Money))
-	RecordTopupLog(topUp.UserId, common.NewMessage("Online top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%f", topUp.Money)}), callerIp, topUp.PaymentMethod, PaymentProviderEpay)
+	message := common.NewMessage("Online top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%f", topUp.Money)})
+	RecordTopupLog(topUp.UserId, topUpCreditMessage(message, quotaToAdd, repaid), callerIp, topUp.PaymentMethod, PaymentProviderEpay)
 	return false, nil
 }
 
@@ -238,16 +285,11 @@ func Recharge(referenceId string, customerId string, callerIp string) (err error
 		return errors.New("payment order number not provided")
 	}
 
-	var quota int
+	var quota, repaid int
 	topUp := &TopUp{}
 
-	refCol := "`trade_no`"
-	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
-		refCol = `"trade_no"`
-	}
-
 	err = DB.Transaction(func(tx *gorm.DB) error {
-		err := lockForUpdate(tx).Where(refCol+" = ?", referenceId).First(topUp).Error
+		err := topUpForUpdate(tx, referenceId, topUp)
 		if err != nil {
 			return errors.New("top-up order not found")
 		}
@@ -256,35 +298,28 @@ func Recharge(referenceId string, customerId string, callerIp string) (err error
 			return ErrPaymentMethodMismatch
 		}
 
+		if topUp.Status == common.TopUpStatusSuccess {
+			return nil
+		}
 		if topUp.Status != common.TopUpStatusPending {
 			return errors.New("invalid top-up order status")
 		}
 
-		topUp.CompleteTime = common.GetTimestamp()
-		topUp.Status = common.TopUpStatusSuccess
-		err = tx.Save(topUp).Error
-		if err != nil {
-			return err
-		}
-
-		quota, err = common.WalletQuotaFromDecimalStrict(
-			decimal.NewFromFloat(topUp.Money).Mul(decimal.NewFromFloat(common.QuotaPerUnit)),
-		)
-		if err != nil || quota <= 0 {
-			return ErrInvalidTopUpQuota
-		}
-		return creditTopUpQuota(tx, topUp.UserId, quota, map[string]any{
-			"stripe_customer": customerId,
-		})
+		quota, repaid, err = topUp.complete(tx, map[string]any{"stripe_customer": customerId})
+		return err
 	})
 
 	if err != nil {
 		common.SysError(common.LogText("topup failed: %s", err.Error()))
 		return errors.New("top-up failed")
 	}
-	syncCreditUserQuotaCache(topUp.UserId, quota, common.LogText("stripe topup"))
+	if quota == 0 {
+		return nil
+	}
+	syncCreditUserQuotaCache(topUp.UserId, quota-repaid, common.LogText("stripe topup"))
 
-	RecordTopupLog(topUp.UserId, common.NewMessage("Online top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"quota": logger.FormatQuota(quota), "amount": topUp.Amount}), callerIp, topUp.PaymentMethod, PaymentMethodStripe)
+	message := common.NewMessage("Online top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"quota": logger.FormatQuota(quota), "amount": topUp.Amount})
+	RecordTopupLog(topUp.UserId, topUpCreditMessage(message, quota, repaid), callerIp, topUp.PaymentMethod, PaymentMethodStripe)
 
 	return nil
 }
@@ -452,20 +487,15 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 		return common.NewMessage("Order number not provided")
 	}
 
-	refCol := "`trade_no`"
-	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
-		refCol = `"trade_no"`
-	}
-
 	var userId int
-	var quotaToAdd int
+	var quotaToAdd, repaid int
 	var payMoney float64
 	var paymentMethod string
 
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		topUp := &TopUp{}
 		// 行级锁，避免并发补单
-		if err := lockForUpdate(tx).Where(refCol+" = ?", tradeNo).First(topUp).Error; err != nil {
+		if err := topUpForUpdate(tx, tradeNo, topUp); err != nil {
 			return common.NewMessage("Top-up order does not exist")
 		}
 
@@ -478,32 +508,9 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 			return common.NewMessage("Order is not pending payment and cannot be completed")
 		}
 
-		// 计算应充值额度：
-		// - Stripe 订单：Money 代表经分组倍率换算后的美元数量，直接 * QuotaPerUnit
-		// - 其他订单（如易支付）：Amount 为美元数量，* QuotaPerUnit
-		var quotaErr error
-		if topUp.PaymentProvider == PaymentProviderStripe {
-			quotaToAdd, quotaErr = common.WalletQuotaFromDecimalStrict(
-				decimal.NewFromFloat(topUp.Money).Mul(decimal.NewFromFloat(common.QuotaPerUnit)),
-			)
-		} else {
-			quotaToAdd, quotaErr = common.WalletQuotaFromDecimalStrict(
-				decimal.NewFromInt(topUp.Amount).Mul(decimal.NewFromFloat(common.QuotaPerUnit)),
-			)
-		}
-		if quotaErr != nil || quotaToAdd <= 0 {
-			return ErrInvalidTopUpQuota
-		}
-
-		// 标记完成
-		topUp.CompleteTime = common.GetTimestamp()
-		topUp.Status = common.TopUpStatusSuccess
-		if err := tx.Save(topUp).Error; err != nil {
-			return err
-		}
-
-		// 增加用户额度（立即写库，保持一致性）
-		if err := creditTopUpQuota(tx, topUp.UserId, quotaToAdd, nil); err != nil {
+		var err error
+		quotaToAdd, repaid, err = topUp.complete(tx, nil)
+		if err != nil {
 			return err
 		}
 
@@ -518,8 +525,12 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 	}
 
 	// 事务外记录日志，避免阻塞
-	syncCreditUserQuotaCache(userId, quotaToAdd, common.LogText("manual topup"))
-	RecordTopupLog(userId, common.NewMessage("Administrator completed the order, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%f", payMoney)}), callerIp, paymentMethod, "admin")
+	if quotaToAdd == 0 {
+		return nil
+	}
+	syncCreditUserQuotaCache(userId, quotaToAdd-repaid, common.LogText("manual topup"))
+	message := common.NewMessage("Administrator completed the order, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%f", payMoney)})
+	RecordTopupLog(userId, topUpCreditMessage(message, quotaToAdd, repaid), callerIp, paymentMethod, "admin")
 	return nil
 }
 func RechargeCreem(referenceId string, customerEmail string, customerName string, callerIp string) (err error) {
@@ -527,16 +538,11 @@ func RechargeCreem(referenceId string, customerEmail string, customerName string
 		return errors.New("payment order number not provided")
 	}
 
-	var quota int
+	var quota, repaid int
 	topUp := &TopUp{}
 
-	refCol := "`trade_no`"
-	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
-		refCol = `"trade_no"`
-	}
-
 	err = DB.Transaction(func(tx *gorm.DB) error {
-		err := lockForUpdate(tx).Where(refCol+" = ?", referenceId).First(topUp).Error
+		err := topUpForUpdate(tx, referenceId, topUp)
 		if err != nil {
 			return errors.New("top-up order not found")
 		}
@@ -545,21 +551,11 @@ func RechargeCreem(referenceId string, customerEmail string, customerName string
 			return ErrPaymentMethodMismatch
 		}
 
+		if topUp.Status == common.TopUpStatusSuccess {
+			return nil
+		}
 		if topUp.Status != common.TopUpStatusPending {
 			return errors.New("invalid top-up order status")
-		}
-
-		topUp.CompleteTime = common.GetTimestamp()
-		topUp.Status = common.TopUpStatusSuccess
-		err = tx.Save(topUp).Error
-		if err != nil {
-			return err
-		}
-
-		// Creem 直接使用 Amount 作为充值额度（整数）
-		quota, err = common.WalletQuotaFromDecimalStrict(decimal.NewFromInt(topUp.Amount))
-		if err != nil || quota <= 0 {
-			return ErrInvalidTopUpQuota
 		}
 
 		// 构建更新字段，优先使用邮箱，如果邮箱为空则使用用户名
@@ -580,16 +576,21 @@ func RechargeCreem(referenceId string, customerEmail string, customerName string
 			}
 		}
 
-		return creditTopUpQuota(tx, topUp.UserId, quota, updateFields)
+		quota, repaid, err = topUp.complete(tx, updateFields)
+		return err
 	})
 
 	if err != nil {
 		common.SysError(common.LogText("creem topup failed: %s", err.Error()))
 		return errors.New("top-up failed")
 	}
-	syncCreditUserQuotaCache(topUp.UserId, quota, common.LogText("creem topup"))
+	if quota == 0 {
+		return nil
+	}
+	syncCreditUserQuotaCache(topUp.UserId, quota-repaid, common.LogText("creem topup"))
 
-	RecordTopupLog(topUp.UserId, common.NewMessage("{{provider}} top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"provider": "Creem", "quota": quota, "amount": fmt.Sprintf("%.2f", topUp.Money)}), callerIp, topUp.PaymentMethod, PaymentMethodCreem)
+	message := common.NewMessage("{{provider}} top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"provider": "Creem", "quota": quota, "amount": fmt.Sprintf("%.2f", topUp.Money)})
+	RecordTopupLog(topUp.UserId, topUpCreditMessage(message, quota, repaid), callerIp, topUp.PaymentMethod, PaymentMethodCreem)
 
 	return nil
 }
@@ -599,16 +600,11 @@ func RechargeWaffo(tradeNo string, callerIp string) (err error) {
 		return errors.New("payment order number not provided")
 	}
 
-	var quotaToAdd int
+	var quotaToAdd, repaid int
 	topUp := &TopUp{}
 
-	refCol := "`trade_no`"
-	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
-		refCol = `"trade_no"`
-	}
-
 	err = DB.Transaction(func(tx *gorm.DB) error {
-		err := lockForUpdate(tx).Where(refCol+" = ?", tradeNo).First(topUp).Error
+		err := topUpForUpdate(tx, tradeNo, topUp)
 		if err != nil {
 			return errors.New("top-up order not found")
 		}
@@ -625,30 +621,19 @@ func RechargeWaffo(tradeNo string, callerIp string) (err error) {
 			return errors.New("invalid top-up order status")
 		}
 
-		quotaToAdd, err = common.WalletQuotaFromDecimalStrict(
-			decimal.NewFromInt(topUp.Amount).Mul(decimal.NewFromFloat(common.QuotaPerUnit)),
-		)
-		if err != nil || quotaToAdd <= 0 {
-			return ErrInvalidTopUpQuota
-		}
-
-		topUp.CompleteTime = common.GetTimestamp()
-		topUp.Status = common.TopUpStatusSuccess
-		if err := tx.Save(topUp).Error; err != nil {
-			return err
-		}
-
-		return creditTopUpQuota(tx, topUp.UserId, quotaToAdd, nil)
+		quotaToAdd, repaid, err = topUp.complete(tx, nil)
+		return err
 	})
 
 	if err != nil {
 		common.SysError(common.LogText("waffo topup failed: %s", err.Error()))
 		return errors.New("top-up failed")
 	}
-	syncCreditUserQuotaCache(topUp.UserId, quotaToAdd, common.LogText("waffo topup"))
+	syncCreditUserQuotaCache(topUp.UserId, quotaToAdd-repaid, common.LogText("waffo topup"))
 
 	if quotaToAdd > 0 {
-		RecordTopupLog(topUp.UserId, common.NewMessage("{{provider}} top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"provider": "Waffo", "quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%.2f", topUp.Money)}), callerIp, topUp.PaymentMethod, PaymentMethodWaffo)
+		message := common.NewMessage("{{provider}} top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"provider": "Waffo", "quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%.2f", topUp.Money)})
+		RecordTopupLog(topUp.UserId, topUpCreditMessage(message, quotaToAdd, repaid), callerIp, topUp.PaymentMethod, PaymentMethodWaffo)
 	}
 
 	return nil
@@ -659,16 +644,11 @@ func RechargeWaffoPancake(tradeNo string) (err error) {
 		return errors.New("payment order number not provided")
 	}
 
-	var quotaToAdd int
+	var quotaToAdd, repaid int
 	topUp := &TopUp{}
 
-	refCol := "`trade_no`"
-	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
-		refCol = `"trade_no"`
-	}
-
 	err = DB.Transaction(func(tx *gorm.DB) error {
-		err := lockForUpdate(tx).Where(refCol+" = ?", tradeNo).First(topUp).Error
+		err := topUpForUpdate(tx, tradeNo, topUp)
 		if err != nil {
 			return errors.New("top-up order not found")
 		}
@@ -685,30 +665,19 @@ func RechargeWaffoPancake(tradeNo string) (err error) {
 			return errors.New("invalid top-up order status")
 		}
 
-		quotaToAdd, err = common.WalletQuotaFromDecimalStrict(
-			decimal.NewFromInt(topUp.Amount).Mul(decimal.NewFromFloat(common.QuotaPerUnit)),
-		)
-		if err != nil || quotaToAdd <= 0 {
-			return ErrInvalidTopUpQuota
-		}
-
-		topUp.CompleteTime = common.GetTimestamp()
-		topUp.Status = common.TopUpStatusSuccess
-		if err := tx.Save(topUp).Error; err != nil {
-			return err
-		}
-
-		return creditTopUpQuota(tx, topUp.UserId, quotaToAdd, nil)
+		quotaToAdd, repaid, err = topUp.complete(tx, nil)
+		return err
 	})
 
 	if err != nil {
 		common.SysError(common.LogText("waffo pancake topup failed: %s", err.Error()))
 		return errors.New("top-up failed")
 	}
-	syncCreditUserQuotaCache(topUp.UserId, quotaToAdd, common.LogText("waffo pancake topup"))
+	syncCreditUserQuotaCache(topUp.UserId, quotaToAdd-repaid, common.LogText("waffo pancake topup"))
 
 	if quotaToAdd > 0 {
-		RecordLog(topUp.UserId, LogTypeTopup, common.NewMessage("{{provider}} top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"provider": "Waffo Pancake", "quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%.2f", topUp.Money)}))
+		message := common.NewMessage("{{provider}} top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"provider": "Waffo Pancake", "quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%.2f", topUp.Money)})
+		RecordLog(topUp.UserId, LogTypeTopup, topUpCreditMessage(message, quotaToAdd, repaid))
 	}
 
 	return nil

@@ -1345,7 +1345,7 @@
       "get": {
         "summary": "获取当前用户信息",
         "deprecated": false,
-        "description": "🔐 需要登录（User权限）",
+        "description": "需要登录。data.quota 为有符号钱包余额，credit_limit 为授信上限，credit_used 为未偿授信，credit_settled 为累计已还授信。金额以 quota 单位返回。",
         "tags": [
           "用户管理"
         ],
@@ -2091,7 +2091,7 @@
     },
     "/api/user/manage": {
       "post": {
-        "summary": "管理用户状态",
+        "summary": "管理用户状态或授信额度",
         "deprecated": false,
         "description": "👨‍💼 需要管理员权限（Admin）",
         "tags": [
@@ -2114,8 +2114,21 @@
                       "enable",
                       "delete",
                       "promote",
-                      "demote"
+                      "demote",
+                      "credit_grant"
                     ]
+                  },
+                  "credit_limit": {
+                    "type": "integer",
+                    "format": "int64",
+                    "minimum": 0,
+                    "description": "credit_grant 必填，以 quota 单位设置授信上限。上限须覆盖未偿授信和钱包透支。"
+                  },
+                  "ref": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 255,
+                    "description": "credit_grant 必填，授信协议编号。"
                   }
                 }
               }
@@ -5474,7 +5487,37 @@
             "type": "string"
           },
           "quota": {
-            "type": "integer"
+            "type": "integer",
+            "format": "int64",
+            "description": "钱包余额。预扣和超出授信的实际费用均可能使余额为负。新请求可用额度为 quota + credit_limit - credit_used。"
+          },
+          "credit_limit": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "readOnly": true,
+            "description": "循环授信上限"
+          },
+          "credit_used": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "readOnly": true,
+            "description": "已记入授信且尚未偿还的欠款"
+          },
+          "credit_settled": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "readOnly": true,
+            "description": "累计通过回款核销的授信额度"
+          },
+          "wallet_reserved": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "readOnly": true,
+            "description": "授信账户的在途预扣总额。它占用可用额度，结算后才计入实际余额或欠款。"
           },
           "used_quota": {
             "type": "integer"

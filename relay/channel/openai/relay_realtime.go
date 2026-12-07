@@ -1,7 +1,9 @@
 package openai
 
 import (
+	"context"
 	"fmt"
+	"math"
 	"sync"
 
 	"github.com/QuantumNous/new-api/common"
@@ -33,9 +35,61 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 	receiveChan := make(chan []byte, 100)
 	errChan := make(chan error, 2)
 
-	usage := &dto.RealtimeUsage{}
-	localUsage := &dto.RealtimeUsage{}
-	sumUsage := &dto.RealtimeUsage{}
+	var usageMu sync.Mutex
+	var localUsage, totalUsage dto.RealtimeUsage
+	var previousCost int
+	usageClosed := false
+
+	// Both readers use and update the session's tools, audio formats and token estimates.
+	accountEvent := func(event *dto.RealtimeEvent, fromClient bool) (int, error) {
+		usageMu.Lock()
+		defer usageMu.Unlock()
+		if usageClosed {
+			return 0, context.Canceled
+		}
+		if s := event.Session; s != nil {
+			switch {
+			case fromClient && event.Type == dto.RealtimeEventTypeSessionUpdate && s.Tools != nil:
+				info.RealtimeTools = s.Tools
+			case !fromClient && (event.Type == dto.RealtimeEventTypeSessionUpdated || event.Type == dto.RealtimeEventTypeSessionCreated):
+				info.InputAudioFormat = common.GetStringIfEmpty(s.InputAudioFormat, info.InputAudioFormat)
+				info.OutputAudioFormat = common.GetStringIfEmpty(s.OutputAudioFormat, info.OutputAudioFormat)
+				return 0, nil
+			}
+		}
+
+		done := !fromClient && event.Type == dto.RealtimeEventTypeResponseDone
+		observed := &localUsage
+		if done && event.Response != nil && event.Response.Usage != nil {
+			// Upstream's final response usage replaces this response's estimates.
+			observed = event.Response.Usage
+		} else {
+			text, audio, err := service.CountTokenRealtime(info, *event, info.UpstreamModelName)
+			if err != nil {
+				return 0, fmt.Errorf("error counting text token: %w", err)
+			}
+			logger.LogInfo(c, common.LogText("type: %s, textToken: %d, audioToken: %d", event.Type, text, audio))
+			tokens := addRealtimeTokens(max(text, 0), audio)
+			localUsage.TotalTokens = addRealtimeTokens(localUsage.TotalTokens, tokens)
+			if fromClient || done {
+				localUsage.InputTokens = addRealtimeTokens(localUsage.InputTokens, tokens)
+				localUsage.InputTokenDetails.TextTokens = addRealtimeTokens(localUsage.InputTokenDetails.TextTokens, text)
+				localUsage.InputTokenDetails.AudioTokens = addRealtimeTokens(localUsage.InputTokenDetails.AudioTokens, audio)
+			} else {
+				localUsage.OutputTokens = addRealtimeTokens(localUsage.OutputTokens, tokens)
+				localUsage.OutputTokenDetails.TextTokens = addRealtimeTokens(localUsage.OutputTokenDetails.TextTokens, text)
+				localUsage.OutputTokenDetails.AudioTokens = addRealtimeTokens(localUsage.OutputTokenDetails.AudioTokens, audio)
+			}
+			if !done {
+				return 0, nil
+			}
+			info.IsFirstRequest = false
+		}
+
+		cost, err := preConsumeUsage(c, info, observed, &totalUsage, &previousCost)
+		localUsage = dto.RealtimeUsage{}
+		return cost, err
+	}
 
 	// The request plugins answer the client and cancel upstream responses
 	// from either reader, so each socket takes one writer at a time.
@@ -110,24 +164,10 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 					}
 				}
 
-				if realtimeEvent.Type == dto.RealtimeEventTypeSessionUpdate {
-					if realtimeEvent.Session != nil {
-						if realtimeEvent.Session.Tools != nil {
-							info.RealtimeTools = realtimeEvent.Session.Tools
-						}
-					}
-				}
-
-				textToken, audioToken, err := service.CountTokenRealtime(info, *realtimeEvent, info.UpstreamModelName)
-				if err != nil {
-					errChan <- fmt.Errorf("error counting text token: %v", err)
+				if _, err := accountEvent(realtimeEvent, true); err != nil {
+					errChan <- err
 					return
 				}
-				logger.LogInfo(c, common.LogText("type: %s, textToken: %d, audioToken: %d", realtimeEvent.Type, textToken, audioToken))
-				localUsage.TotalTokens += textToken + audioToken
-				localUsage.InputTokens += textToken + audioToken
-				localUsage.InputTokenDetails.TextTokens += textToken
-				localUsage.InputTokenDetails.AudioTokens += audioToken
 
 				err = writeTarget(message)
 				if err != nil {
@@ -170,71 +210,10 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 					return
 				}
 
-				// quota is what a response.done was charged.
-				quota := 0
-				if realtimeEvent.Type == dto.RealtimeEventTypeResponseDone {
-					realtimeUsage := realtimeEvent.Response.Usage
-					if realtimeUsage != nil {
-						usage.TotalTokens += realtimeUsage.TotalTokens
-						usage.InputTokens += realtimeUsage.InputTokens
-						usage.OutputTokens += realtimeUsage.OutputTokens
-						usage.InputTokenDetails.AudioTokens += realtimeUsage.InputTokenDetails.AudioTokens
-						usage.InputTokenDetails.CachedTokens += realtimeUsage.InputTokenDetails.CachedTokens
-						usage.InputTokenDetails.TextTokens += realtimeUsage.InputTokenDetails.TextTokens
-						usage.OutputTokenDetails.AudioTokens += realtimeUsage.OutputTokenDetails.AudioTokens
-						usage.OutputTokenDetails.TextTokens += realtimeUsage.OutputTokenDetails.TextTokens
-						quota, err = preConsumeUsage(c, info, usage, sumUsage)
-						if err != nil {
-							errChan <- fmt.Errorf("error consume usage: %v", err)
-							return
-						}
-						// 本次计费完成，清除
-						usage = &dto.RealtimeUsage{}
-
-						localUsage = &dto.RealtimeUsage{}
-					} else {
-						textToken, audioToken, err := service.CountTokenRealtime(info, *realtimeEvent, info.UpstreamModelName)
-						if err != nil {
-							errChan <- fmt.Errorf("error counting text token: %v", err)
-							return
-						}
-						logger.LogInfo(c, common.LogText("type: %s, textToken: %d, audioToken: %d", realtimeEvent.Type, textToken, audioToken))
-						localUsage.TotalTokens += textToken + audioToken
-						info.IsFirstRequest = false
-						localUsage.InputTokens += textToken + audioToken
-						localUsage.InputTokenDetails.TextTokens += textToken
-						localUsage.InputTokenDetails.AudioTokens += audioToken
-						quota, err = preConsumeUsage(c, info, localUsage, sumUsage)
-						if err != nil {
-							errChan <- fmt.Errorf("error consume usage: %v", err)
-							return
-						}
-						// 本次计费完成，清除
-						localUsage = &dto.RealtimeUsage{}
-						// print now usage
-					}
-					logger.LogInfo(c, common.LogText("realtime streaming sumUsage: %v", sumUsage))
-					logger.LogInfo(c, common.LogText("realtime streaming localUsage: %v", localUsage))
-					logger.LogInfo(c, common.LogText("realtime streaming localUsage: %v", localUsage))
-
-				} else if realtimeEvent.Type == dto.RealtimeEventTypeSessionUpdated || realtimeEvent.Type == dto.RealtimeEventTypeSessionCreated {
-					realtimeSession := realtimeEvent.Session
-					if realtimeSession != nil {
-						// update audio format
-						info.InputAudioFormat = common.GetStringIfEmpty(realtimeSession.InputAudioFormat, info.InputAudioFormat)
-						info.OutputAudioFormat = common.GetStringIfEmpty(realtimeSession.OutputAudioFormat, info.OutputAudioFormat)
-					}
-				} else {
-					textToken, audioToken, err := service.CountTokenRealtime(info, *realtimeEvent, info.UpstreamModelName)
-					if err != nil {
-						errChan <- fmt.Errorf("error counting text token: %v", err)
-						return
-					}
-					logger.LogInfo(c, common.LogText("type: %s, textToken: %d, audioToken: %d", realtimeEvent.Type, textToken, audioToken))
-					localUsage.TotalTokens += textToken + audioToken
-					localUsage.OutputTokens += textToken + audioToken
-					localUsage.OutputTokenDetails.TextTokens += textToken
-					localUsage.OutputTokenDetails.AudioTokens += audioToken
+				quota, err := accountEvent(realtimeEvent, false)
+				if err != nil {
+					errChan <- err
+					return
 				}
 
 				if plugins != nil {
@@ -265,32 +244,37 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 	case <-c.Done():
 	}
 
-	if usage.TotalTokens != 0 {
-		_, _ = preConsumeUsage(c, info, usage, sumUsage)
-	}
-
-	if localUsage.TotalTokens != 0 {
-		_, _ = preConsumeUsage(c, info, localUsage, sumUsage)
-	}
-
-	// check usage total tokens, if 0, use local usage
-
-	return nil, sumUsage
+	usageMu.Lock()
+	defer usageMu.Unlock()
+	usageClosed = true
+	addRealtimeUsage(&totalUsage, &localUsage)
+	return nil, &totalUsage
 }
 
-func preConsumeUsage(ctx *gin.Context, info *relaycommon.RelayInfo, usage *dto.RealtimeUsage, totalUsage *dto.RealtimeUsage) (int, error) {
-	if usage == nil || totalUsage == nil {
-		return 0, fmt.Errorf("invalid usage pointer")
+// Each response contributes to final settlement even when the user cannot
+// reserve its full cost. The plugin receives only this response's share.
+func preConsumeUsage(ctx *gin.Context, info *relaycommon.RelayInfo, usage, total *dto.RealtimeUsage, previousCost *int) (int, error) {
+	addRealtimeUsage(total, usage)
+	cost, err := service.PreWssConsumeQuota(ctx, info, total)
+	if err != nil {
+		return 0, fmt.Errorf("error consume usage: %w", err)
 	}
+	responseCost := max(0, cost-*previousCost)
+	*previousCost = cost
+	return responseCost, nil
+}
 
-	totalUsage.TotalTokens += usage.TotalTokens
-	totalUsage.InputTokens += usage.InputTokens
-	totalUsage.OutputTokens += usage.OutputTokens
-	totalUsage.InputTokenDetails.CachedTokens += usage.InputTokenDetails.CachedTokens
-	totalUsage.InputTokenDetails.TextTokens += usage.InputTokenDetails.TextTokens
-	totalUsage.InputTokenDetails.AudioTokens += usage.InputTokenDetails.AudioTokens
-	totalUsage.OutputTokenDetails.TextTokens += usage.OutputTokenDetails.TextTokens
-	totalUsage.OutputTokenDetails.AudioTokens += usage.OutputTokenDetails.AudioTokens
-	// clear usage
-	return service.PreWssConsumeQuota(ctx, info, usage)
+func addRealtimeTokens(current, extra int) int {
+	return current + min(max(extra, 0), math.MaxInt-current)
+}
+
+func addRealtimeUsage(t, u *dto.RealtimeUsage) {
+	t.TotalTokens = addRealtimeTokens(t.TotalTokens, u.TotalTokens)
+	t.InputTokens = addRealtimeTokens(t.InputTokens, u.InputTokens)
+	t.OutputTokens = addRealtimeTokens(t.OutputTokens, u.OutputTokens)
+	t.InputTokenDetails.CachedTokens = addRealtimeTokens(t.InputTokenDetails.CachedTokens, u.InputTokenDetails.CachedTokens)
+	t.InputTokenDetails.TextTokens = addRealtimeTokens(t.InputTokenDetails.TextTokens, u.InputTokenDetails.TextTokens)
+	t.InputTokenDetails.AudioTokens = addRealtimeTokens(t.InputTokenDetails.AudioTokens, u.InputTokenDetails.AudioTokens)
+	t.OutputTokenDetails.TextTokens = addRealtimeTokens(t.OutputTokenDetails.TextTokens, u.OutputTokenDetails.TextTokens)
+	t.OutputTokenDetails.AudioTokens = addRealtimeTokens(t.OutputTokenDetails.AudioTokens, u.OutputTokenDetails.AudioTokens)
 }

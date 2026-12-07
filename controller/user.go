@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
@@ -510,6 +511,10 @@ func buildSelfUserData(user *model.User) map[string]any {
 		"telegram_id":       user.TelegramId,
 		"group":             user.Group,
 		"quota":             user.Quota,
+		"credit_limit":      user.CreditLimit,
+		"credit_used":       user.CreditUsed,
+		"credit_settled":    user.CreditSettled,
+		"wallet_reserved":   user.WalletReserved,
 		"used_quota":        user.UsedQuota,
 		"request_count":     user.RequestCount,
 		"aff_code":          user.AffCode,
@@ -1084,10 +1089,12 @@ func updateAdminPermissionsForUserInTx(c *gin.Context, tx *gorm.DB, userID int, 
 }
 
 type ManageRequest struct {
-	Id     int    `json:"id"`
-	Action string `json:"action"`
-	Value  int    `json:"value"`
-	Mode   string `json:"mode"`
+	Id          int    `json:"id"`
+	Action      string `json:"action"`
+	Value       int    `json:"value"`
+	Mode        string `json:"mode"`
+	CreditLimit *int   `json:"credit_limit"`
+	Ref         string `json:"ref"`
 }
 
 // ManageUser Only admin user can do this
@@ -1118,6 +1125,26 @@ func ManageUser(c *gin.Context) {
 		return
 	}
 	switch req.Action {
+	case "credit_grant":
+		ref := strings.TrimSpace(req.Ref)
+		if req.Id <= 0 || req.CreditLimit == nil || *req.CreditLimit < 0 || *req.CreditLimit > common.MaxWalletQuota || ref == "" || utf8.RuneCountInString(ref) > 255 {
+			common.ApiErrorT(c, "Invalid parameters")
+			return
+		}
+		if err := model.SetUserCreditLimit(req.Id, *req.CreditLimit); err != nil {
+			if errors.Is(err, model.ErrCreditLimitBelowUsed) {
+				common.ApiErrorT(c, "Credit limit must cover outstanding credit and any wallet overdraft")
+			} else {
+				common.ApiError(c, err)
+			}
+			return
+		}
+		recordManageAuditFor(c, user.Id, "user.manage", map[string]any{
+			"action": req.Action, "username": user.Username, "id": user.Id,
+			"credit_limit": *req.CreditLimit, "ref": ref,
+		})
+		common.ApiSuccess(c, nil)
+		return
 	case "disable":
 		user.Status = common.UserStatusDisabled
 		if user.Role == common.RoleRootUser {

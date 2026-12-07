@@ -315,7 +315,7 @@ func runCostAccountingMatrix(t *testing.T, kind common.DatabaseType, db, logDB *
 			{UserId: 7, Type: LogTypeRefund, CreatedAt: hour + 4, ModelName: "m", Group: "vip", ChannelId: 3, Quota: 50, Other: `{"group_ratio":2}`},
 		}
 		for i := range legacyLogs {
-			require.NoError(t, logDB.Omit("standard_quota", "cost_quota").Create(&legacyLogs[i]).Error)
+			require.NoError(t, logDB.Omit("standard_quota", "cost_quota", "credit_consumed").Create(&legacyLogs[i]).Error)
 		}
 		bucket = QuotaData{UserID: 7, Username: "carol", ModelName: "m", UseGroup: "vip", ChannelID: 3, CreatedAt: hour, Count: 3, Quota: 490}
 		orphan = QuotaData{UserID: 7, Username: "carol", ModelName: "gone", CreatedAt: hour - 3600, Count: 1, Quota: 77}

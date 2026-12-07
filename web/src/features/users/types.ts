@@ -43,6 +43,10 @@ export const userSchema = z.object({
   telegram_id: z.string().optional(),
   email: z.string().optional(),
   quota: z.number(),
+  credit_limit: z.number().optional(),
+  credit_used: z.number().optional(),
+  wallet_reserved: z.number().optional(),
+  credit_settled: z.number().optional(),
   used_quota: z.number(),
   request_count: z.number(),
   group: z.string(),
@@ -138,12 +142,9 @@ export type ManageUserAction =
 
 export type QuotaAdjustMode = 'add' | 'subtract' | 'override'
 
-export interface ManageUserQuotaPayload {
-  id: number
-  action: 'add_quota'
-  mode: QuotaAdjustMode
-  value: number
-}
+export type ManageUserQuotaPayload =
+  | { id: number; action: 'add_quota'; mode: QuotaAdjustMode; value: number }
+  | { id: number; action: 'credit_grant'; credit_limit: number; ref: string }
 
 // ============================================================================
 // Dialog Types

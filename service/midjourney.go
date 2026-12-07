@@ -36,6 +36,7 @@ func PrepareMidjourneyTaskBilling(relayInfo *relaycommon.RelayInfo, task *model.
 		return false, errors.New("Midjourney task is nil")
 	}
 	task.Quota = 0
+	task.CreditConsumed = 0
 	task.TokenId = 0
 	task.BillingChannelId = 0
 	if !shouldBill {
@@ -59,6 +60,29 @@ func PrepareMidjourneyTaskBilling(relayInfo *relaycommon.RelayInfo, task *model.
 	return true, nil
 }
 
+// InsertAndBillMidjourneyTask keeps a credit-funded task invisible to pollers
+// until its charge has committed. Ordinary wallets retain their cache/batch path.
+func InsertAndBillMidjourneyTask(info *relaycommon.RelayInfo, task *model.Midjourney, prepared bool) (bool, error) {
+	if prepared && info.CreditWallet {
+		var tokenID int
+		if !info.IsPlayground {
+			tokenID = info.TokenId
+		}
+		if err := task.InsertWithWalletCredit(tokenID, info.TokenKey); err != nil {
+			return false, err
+		}
+		info.CreditConsumed += task.CreditConsumed
+		if task.Quota > 0 {
+			checkAndSendQuotaNotify(info, task.Quota, 0)
+		}
+		return true, nil
+	}
+	if err := task.Insert(); err != nil {
+		return false, err
+	}
+	return SettleMidjourneyTaskBilling(info, task, prepared)
+}
+
 // SettleMidjourneyTaskBilling charges a persisted legacy task and records the applied stages.
 func SettleMidjourneyTaskBilling(relayInfo *relaycommon.RelayInfo, task *model.Midjourney, prepared bool) (bool, error) {
 	if !prepared {
@@ -71,7 +95,8 @@ func SettleMidjourneyTaskBilling(relayInfo *relaycommon.RelayInfo, task *model.M
 		return false, errors.New("Midjourney task must be persisted before billing")
 	}
 
-	result, billingErr := postConsumeQuotaWithResult(relayInfo, task.Quota, 0, true)
+	creditBefore := relayInfo.CreditConsumed
+	result, billingErr := postConsumeQuotaWithResult(relayInfo, task.Quota, 0, true, model.ChargeLegacyWallet)
 	if !result.FundingApplied {
 		task.Quota = 0
 		task.TokenId = 0
@@ -82,6 +107,7 @@ func SettleMidjourneyTaskBilling(relayInfo *relaycommon.RelayInfo, task *model.M
 		return false, billingErr
 	}
 
+	task.CreditConsumed = relayInfo.CreditConsumed - creditBefore
 	task.TokenId = 0
 	if result.TokenApplied {
 		task.TokenId = relayInfo.TokenId
@@ -93,18 +119,29 @@ func SettleMidjourneyTaskBilling(relayInfo *relaycommon.RelayInfo, task *model.M
 }
 
 // RefundMidjourneyQuota reverses every accounting element recorded for a billed legacy task.
-func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason string) bool {
+func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason string, previousStatus ...string) bool {
 	quota := task.Quota
 	if quota == 0 {
 		return true
 	}
 
-	if err := model.IncreaseUserQuota(task.UserId, quota, false); err != nil {
+	billingChannelId := task.GetBillingChannelId()
+	var won bool
+	var creditRefund int
+	var err error
+	if len(previousStatus) != 0 {
+		won, creditRefund, err = task.FailAndRefund(ctx, previousStatus[0])
+	} else {
+		won, creditRefund, err = task.RefundWalletQuota()
+	}
+	if err != nil {
 		logger.LogWarn(ctx, common.LogText("failed to refund Midjourney user quota, task %s: %s", task.MjId, err.Error()))
 		return false
 	}
-
-	if task.TokenId > 0 {
+	if !won {
+		return true
+	}
+	if len(previousStatus) == 0 && task.TokenId > 0 {
 		tokenKey := resolveTokenKey(ctx, task.TokenId, task.MjId)
 		if tokenKey != "" {
 			if err := model.IncreaseTokenQuota(task.TokenId, tokenKey, quota); err != nil {
@@ -113,26 +150,22 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 		}
 	}
 
-	billingChannelId := task.GetBillingChannelId()
 	model.UpdateUserUsedQuota(task.UserId, -quota)
 	model.UpdateChannelUsedQuota(billingChannelId, -quota)
 	other := model.NewLogOther()
 	other.SetPublic("task_id", task.MjId)
 	other.SetPublic("reason", reason)
 	model.RecordTaskBillingLog(model.RecordTaskBillingLogParams{
-		UserId:    task.UserId,
-		LogType:   model.LogTypeRefund,
-		ChannelId: billingChannelId,
-		ModelName: CovertMjpActionToModelName(task.Action),
-		Quota:     quota,
-		TokenId:   task.TokenId,
-		Other:     other,
+		UserId:         task.UserId,
+		LogType:        model.LogTypeRefund,
+		ChannelId:      billingChannelId,
+		ModelName:      CovertMjpActionToModelName(task.Action),
+		Quota:          quota,
+		CreditConsumed: creditRefund,
+		TokenId:        task.TokenId,
+		Other:          other,
 	})
 
-	task.Quota = 0
-	if err := task.UpdateBillingState(); err != nil {
-		logger.LogError(ctx, common.LogText("Midjourney refund succeeded but clearing the quota failed, task %s: %s", task.MjId, err.Error()))
-	}
 	return true
 }
 

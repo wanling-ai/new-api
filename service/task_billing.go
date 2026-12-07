@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -20,6 +21,33 @@ import (
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 )
+
+// InsertCreditTask commits the wallet and token charges before the poller
+// can see the task. A rolled back insert leaves the reservation refundable.
+func (s *BillingSession) InsertCreditTask(ctx context.Context, task *model.Task, omitColumns ...string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.fundingErr != nil {
+		return s.fundingErr
+	}
+	wallet, ok := s.funding.(*WalletFunding)
+	if !ok || !wallet.credit || s.fundingSettled || s.refunded {
+		return errors.New("credit wallet session is not available for task settlement")
+	}
+	if s.relayInfo.IsPlayground {
+		task.PrivateData.TokenId = 0
+	}
+	if err := task.InsertWithWalletCredit(ctx, wallet.consumed, s.tokenConsumed, s.relayInfo.TokenKey, omitColumns...); err != nil {
+		if errors.Is(err, model.ErrCreditCommitUncertain) {
+			s.fundingErr = err
+		}
+		return err
+	}
+	s.relayInfo.CreditConsumed = task.PrivateData.CreditConsumed
+	s.fundingSettled = true
+	s.settled = true
+	return nil
+}
 
 // LogTaskConsumption 记录任务消费日志和统计信息（仅记录，不涉及实际扣费）。
 // 实际扣费已由 BillingSession（PreConsumeBilling + SettleBilling）完成。
@@ -83,14 +111,15 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model
 	}
 	appendRequestPluginRecord(info, other)
 	model.RecordConsumeLog(c, info.UserId, model.RecordConsumeLogParams{
-		ChannelId: info.ChannelId,
-		ModelName: info.OriginModelName,
-		TokenName: tokenName,
-		Quota:     info.PriceData.Quota,
-		Content:   logContent,
-		TokenId:   info.TokenId,
-		Group:     info.UsingGroup,
-		Other:     other,
+		CreditConsumed: info.CreditConsumed,
+		ChannelId:      info.ChannelId,
+		ModelName:      info.OriginModelName,
+		TokenName:      tokenName,
+		Quota:          info.PriceData.Quota,
+		Content:        logContent,
+		TokenId:        info.TokenId,
+		Group:          info.UsingGroup,
+		Other:          other,
 		// Task submit billing tracks the group-ratio-1 charge alongside Quota.
 		StandardQuota: info.PriceData.StandardQuota,
 	})
@@ -118,15 +147,21 @@ func taskIsSubscription(task *model.Task) bool {
 	return task.PrivateData.BillingSource == BillingSourceSubscription && task.PrivateData.SubscriptionId > 0
 }
 
-// taskAdjustFunding 调整任务的资金来源（钱包或订阅），delta > 0 表示扣费，delta < 0 表示退还。
-func taskAdjustFunding(task *model.Task, delta int) error {
+// taskAdjustFunding posts a wallet or subscription delta. A credit refund claims
+// the persisted quota before returning cash or reversing outstanding debt.
+func taskAdjustFunding(task *model.Task, delta int) (changed bool, credit int, err error) {
 	if taskIsSubscription(task) {
-		return model.PostConsumeUserSubscriptionDelta(task.PrivateData.SubscriptionId, int64(delta))
+		err = model.PostConsumeUserSubscriptionDelta(task.PrivateData.SubscriptionId, int64(delta))
+	} else if delta > 0 {
+		credit, err = model.ChargeLegacyWalletForced(task.UserId, delta)
+		task.PrivateData.CreditConsumed += credit
+	} else if task.ID > 0 {
+		return task.RefundWalletQuota(-delta)
+	} else {
+		credit, err = model.RefundWalletCredit(task.UserId, -delta, task.PrivateData.CreditConsumed)
+		task.PrivateData.CreditConsumed -= credit
 	}
-	if delta > 0 {
-		return model.DecreaseUserQuota(task.UserId, delta, false)
-	}
-	return model.IncreaseUserQuota(task.UserId, -delta, false)
+	return err == nil, credit, err
 }
 
 // taskAdjustTokenQuota 调整任务的令牌额度，delta > 0 表示扣费，delta < 0 表示退还。
@@ -267,46 +302,70 @@ func taskModelName(task *model.Task) string {
 // 当异步任务失败时，退还资金与令牌额度，并回减用户和渠道用量。
 // 返回资金来源是否已成功退还；失败时保留 quota，供显式重试或人工对账。
 func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool {
-	quota := task.Quota
-	if quota == 0 {
-		return true
-	}
-
-	// 1. 退还资金来源（钱包或订阅）
-	if err := taskAdjustFunding(task, -quota); err != nil {
+	_, err := refundTaskQuota(ctx, task, nil, reason)
+	if err != nil {
 		logger.LogWarn(ctx, common.LogText("failed to refund the funding source, task %s: %s", task.TaskID, err.Error()))
-		return false
+	}
+	return err == nil
+}
+
+func refundTaskQuota(ctx context.Context, task *model.Task, from *model.TaskStatus, reason string) (bool, error) {
+	quota := task.Quota
+	if quota <= 0 {
+		if from != nil {
+			return task.UpdateWithStatus(*from)
+		}
+		return true, nil
 	}
 
-	// 2. 退还令牌额度
-	taskAdjustTokenQuota(ctx, task, -quota)
+	var refunded bool
+	var credit int
+	var err error
+	if from != nil {
+		var subscriptionID int
+		if taskIsSubscription(task) {
+			subscriptionID = task.PrivateData.SubscriptionId
+		}
+		refunded, credit, err = task.FailAndRefund(ctx, *from, subscriptionID)
+	} else {
+		refunded, credit, err = taskAdjustFunding(task, -quota)
+	}
+	if err != nil || !refunded {
+		return refunded, err
+	}
+	if from == nil {
+		taskAdjustTokenQuota(ctx, task, -quota)
+	}
+	recordTaskRefund(task, quota, credit, reason)
 
-	// 3. 回减预扣时累计的用户和渠道用量，请求次数保持不变
+	// Wallet refunds and terminal transitions clear the marker in their
+	// transaction. An explicit subscription refund still uses the old entry.
+	if task.Quota != 0 {
+		task.Quota = 0
+		if err := task.UpdateQuota(); err != nil {
+			logger.LogError(ctx, common.LogText("refund succeeded but clearing the task quota failed, task %s: %s", task.TaskID, err.Error()))
+		}
+	}
+	return true, nil
+}
+
+func recordTaskRefund(task *model.Task, quota, creditRefund int, reason string) {
 	model.UpdateUserUsedQuota(task.UserId, -quota)
 	model.UpdateChannelUsedQuota(task.ChannelId, -quota)
-
-	// 4. 记录日志
 	other := taskBillingOther(task)
 	other.SetPublic("task_id", task.TaskID)
 	other.SetPublic("reason", reason)
 	model.RecordTaskBillingLog(model.RecordTaskBillingLogParams{
-		UserId:    task.UserId,
-		LogType:   model.LogTypeRefund,
-		ChannelId: task.ChannelId,
-		ModelName: taskModelName(task),
-		Quota:     quota,
-		TokenId:   task.PrivateData.TokenId,
-		Group:     task.Group,
-		Other:     other,
+		CreditConsumed: creditRefund,
+		UserId:         task.UserId,
+		LogType:        model.LogTypeRefund,
+		ChannelId:      task.ChannelId,
+		ModelName:      taskModelName(task),
+		Quota:          quota,
+		TokenId:        task.PrivateData.TokenId,
+		Group:          task.Group,
+		Other:          other,
 	})
-
-	// 5. 资金退款完成后再清除持久化标记。
-	// 回写失败必须显式告警，避免漏掉潜在的重复退款风险。
-	task.Quota = 0
-	if err := task.UpdateQuota(); err != nil {
-		logger.LogError(ctx, common.LogText("refund succeeded but clearing the task quota failed, task %s: %s", task.TaskID, err.Error()))
-	}
-	return true
 }
 
 // RecalculateTaskQuota 通用的异步差额结算。
@@ -335,17 +394,24 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 	))
 
 	// 调整资金来源
-	if err := taskAdjustFunding(task, quotaDelta); err != nil {
+	changed, creditDelta, err := taskAdjustFunding(task, quotaDelta)
+	if err != nil {
 		logger.LogError(ctx, common.LogText("failed to adjust funding for the difference, task %s: %s", task.TaskID, err.Error()))
+		return
+	}
+
+	if !changed {
 		return
 	}
 
 	// 调整令牌额度
 	taskAdjustTokenQuota(ctx, task, quotaDelta)
 
-	task.Quota = actualQuota
-	if err := task.UpdateQuota(); err != nil {
-		logger.LogError(ctx, common.LogText("failed to write back the settled task quota, task %s: %s", task.TaskID, err.Error()))
+	if task.Quota != actualQuota {
+		task.Quota = actualQuota
+		if err := task.UpdateQuota(); err != nil {
+			logger.LogError(ctx, common.LogText("failed to write back the settled task quota, task %s: %s", task.TaskID, err.Error()))
+		}
 	}
 
 	// 提交阶段已经累计过一次请求；结算阶段只调整最终用量。
@@ -369,17 +435,18 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 		attachQuotaSaturationToOther(other, clamp)
 	}
 	model.RecordTaskBillingLog(model.RecordTaskBillingLogParams{
-		UserId:        task.UserId,
-		LogType:       logType,
-		Content:       []*common.Message{reason},
-		ChannelId:     task.ChannelId,
-		ModelName:     taskModelName(task),
-		Quota:         logQuota,
-		TokenId:       task.PrivateData.TokenId,
-		Group:         task.Group,
-		Other:         other,
-		NodeName:      task.PrivateData.NodeName,
-		StandardQuota: standardQuotaFromGroupDelta(logQuota, taskGroupRatio(task)),
+		CreditConsumed: creditDelta,
+		UserId:         task.UserId,
+		LogType:        logType,
+		Content:        []*common.Message{reason},
+		ChannelId:      task.ChannelId,
+		ModelName:      taskModelName(task),
+		Quota:          logQuota,
+		TokenId:        task.PrivateData.TokenId,
+		Group:          task.Group,
+		Other:          other,
+		NodeName:       task.PrivateData.NodeName,
+		StandardQuota:  standardQuotaFromGroupDelta(logQuota, taskGroupRatio(task)),
 	})
 }
 
@@ -398,8 +465,17 @@ func taskGroupRatio(task *model.Task) float64 {
 // 当任务成功且返回了 totalTokens 时，根据模型倍率和分组倍率重新计算实际扣费额度，
 // 与预扣费的差额进行补扣或退还。支持钱包和订阅计费来源。
 func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTokens int) bool {
-	if totalTokens <= 0 {
+	actualQuota, reason, clamp := taskQuotaByTokens(task, totalTokens)
+	if reason == nil {
 		return false
+	}
+	RecalculateTaskQuota(ctx, task, actualQuota, reason, clamp)
+	return true
+}
+
+func taskQuotaByTokens(task *model.Task, totalTokens int) (int, *common.Message, *common.QuotaClamp) {
+	if totalTokens <= 0 {
+		return 0, nil, nil
 	}
 
 	modelName := taskModelName(task)
@@ -408,7 +484,7 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
 	modelRatio, hasRatioSetting, _ := ratio_setting.GetModelRatio(modelName)
 	// 只有配置了倍率(非固定价格)时才按 token 重新计费
 	if !hasRatioSetting || modelRatio <= 0 {
-		return false
+		return 0, nil, nil
 	}
 
 	// 获取用户和组的倍率信息
@@ -420,7 +496,7 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
 		}
 	}
 	if group == "" {
-		return false
+		return 0, nil, nil
 	}
 
 	groupRatio := ratio_setting.GetGroupRatio(group)
@@ -448,8 +524,7 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
 		"group_ratio":      fmt.Sprintf("%.2f", finalGroupRatio),
 		"other_multiplier": fmt.Sprintf("%.4f", otherMultiplier),
 	})
-	RecalculateTaskQuota(ctx, task, actualQuota, reason, clamp)
-	return true
+	return actualQuota, reason, clamp
 }
 
 // EvaluateTaskCompletionUsage evaluates actual facts against the frozen task

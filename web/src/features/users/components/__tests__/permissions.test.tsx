@@ -43,7 +43,7 @@ const label = "View other accounts' audit logs"
 const description =
   'View audit records from user and admin roles. Root records are always excluded.'
 
-function renderPermissions(viewerRole: number, allowed?: boolean) {
+function renderPermissions(viewerRole: number, allowed?: boolean, quota = 0) {
   useAuthStore
     .getState()
     .auth.setUser({ id: 1, username: 'operator', role: viewerRole })
@@ -92,6 +92,7 @@ function renderPermissions(viewerRole: number, allowed?: boolean) {
         success: true,
         data: {
           ...target,
+          quota,
           admin_permissions:
             allowed === undefined ? {} : { audit: { read: allowed } },
         },
@@ -170,11 +171,11 @@ it.each([undefined, true])(
   }
 )
 
-it('root saving an administrator without changing permissions or password does not verify', async () => {
+it('saves a profile edit while the user has a wallet overdraft', async () => {
   const put = vi
     .spyOn(api, 'put')
     .mockResolvedValue({ data: { success: true } })
-  const get = renderPermissions(100, true)
+  const get = renderPermissions(100, true, -500000)
   const displayName = await screen.findByDisplayValue('Managed admin')
   await userEvent.clear(displayName)
   await userEvent.type(displayName, 'Renamed admin')
@@ -195,3 +196,19 @@ it('admin cannot edit the audit permission even when the catalog is available', 
   await screen.findByDisplayValue('Managed admin')
   expect(screen.queryByRole('button', { name: label })).not.toBeInTheDocument()
 })
+
+it.each([
+  [100, true],
+  [10, false],
+  [1, false],
+] as const)(
+  'viewer role %i can adjust a managed administrator credit limit only when authorized',
+  async (role, allowed) => {
+    renderPermissions(role)
+    await screen.findByDisplayValue('Managed admin')
+    await userEvent.click(screen.getByRole('button', { name: 'Adjust Quota' }))
+    const button = screen.queryByRole('button', { name: 'Credit limit' })
+    if (allowed) expect(button).toBeVisible()
+    else expect(button).not.toBeInTheDocument()
+  }
+)

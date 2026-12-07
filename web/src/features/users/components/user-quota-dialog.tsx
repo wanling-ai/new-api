@@ -25,38 +25,64 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { getCurrencyDisplay, getCurrencyLabel } from '@/lib/currency'
-import { formatQuota, parseQuotaFromDollars } from '@/lib/format'
+import {
+  formatQuota,
+  parseQuotaFromDollars,
+  quotaUnitsToDollars,
+} from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 import { cn } from '@/lib/utils'
 
 import { adjustUserQuota } from '../api'
-import type { QuotaAdjustMode } from '../types'
+import type { QuotaAdjustMode, User } from '../types'
 
 interface UserQuotaDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   userId: number
   currentQuota: number
+  creditUser?: Pick<
+    User,
+    'credit_limit' | 'credit_used' | 'quota' | 'wallet_reserved'
+  >
   onSuccess: () => void
 }
 
 export function UserQuotaDialog(props: UserQuotaDialogProps) {
   const { t } = useTranslation()
-  const [mode, setMode] = useState<QuotaAdjustMode>('add')
+  const [mode, setMode] = useState<QuotaAdjustMode | 'credit_grant'>('add')
   const [amount, setAmount] = useState('')
+  const [reference, setReference] = useState('')
   const [loading, setLoading] = useState(false)
 
   const { meta: currencyMeta } = getCurrencyDisplay()
   const currencyLabel = getCurrencyLabel()
   const tokensOnly = currencyMeta.kind === 'tokens'
 
-  const amountValue = Number.parseFloat(amount) || 0
+  const amountValue = Number(amount)
   const quotaValue = parseQuotaFromDollars(Math.abs(amountValue))
+  const credit = props.creditUser
+  const reserved = credit?.wallet_reserved ?? 0
+  const minimumLimit =
+    (credit?.credit_used ?? 0) + Math.max(0, reserved - (credit?.quota ?? 0))
+  const creditLimit = parseQuotaFromDollars(amountValue)
+  const invalidLimit =
+    amount === '' ||
+    !Number.isFinite(amountValue) ||
+    amountValue < 0 ||
+    !Number.isSafeInteger(creditLimit) ||
+    (amountValue > 0 && creditLimit === 0) ||
+    (creditLimit === 0 && reserved > 0) ||
+    (tokensOnly && !Number.isInteger(amountValue)) ||
+    creditLimit < minimumLimit
+  const cannotGrantCredit = !credit || invalidLimit || !reference.trim()
 
   const getPreviewText = () => {
     const current = props.currentQuota
     const val = quotaValue
     switch (mode) {
+      case 'credit_grant':
+        return `${t('Credit limit')}: ${formatQuota(credit?.credit_limit ?? 0)} · ${t('Outstanding credit')}: ${formatQuota(credit?.credit_used ?? 0)}`
       case 'add':
         return `${t('Current quota')}: ${formatQuota(current)}  +${formatQuota(val)} = ${formatQuota(current + val)}`
       case 'subtract':
@@ -71,21 +97,30 @@ export function UserQuotaDialog(props: UserQuotaDialogProps) {
   }
 
   const handleConfirm = async () => {
-    if (!amount && mode !== 'override') return
-    if (quotaValue <= 0 && mode !== 'override') return
+    if (mode === 'credit_grant') {
+      if (cannotGrantCredit) return
+    } else if ((!amount || quotaValue <= 0) && mode !== 'override') return
 
     setLoading(true)
     try {
       const value =
         mode === 'override' ? parseQuotaFromDollars(amountValue) : quotaValue
-      const result = await adjustUserQuota({
-        id: props.userId,
-        action: 'add_quota',
-        mode,
-        value: mode === 'override' ? value : Math.abs(value),
-      })
+      const result = await adjustUserQuota(
+        mode === 'credit_grant'
+          ? {
+              id: props.userId,
+              action: mode,
+              credit_limit: creditLimit,
+              ref: reference.trim(),
+            }
+          : { id: props.userId, action: 'add_quota', mode, value }
+      )
       if (result.success) {
-        toast.success(t('Quota adjusted successfully'))
+        toast.success(
+          mode === 'credit_grant'
+            ? t('Credit limit updated')
+            : t('Quota adjusted successfully')
+        )
         setAmount('')
         setMode('add')
         props.onOpenChange(false)
@@ -123,7 +158,10 @@ export function UserQuotaDialog(props: UserQuotaDialogProps) {
           <Button variant='outline' onClick={handleCancel}>
             {t('Cancel')}
           </Button>
-          <Button onClick={handleConfirm} disabled={loading}>
+          <Button
+            onClick={handleConfirm}
+            disabled={loading || (mode === 'credit_grant' && cannotGrantCredit)}
+          >
             {loading ? t('Processing...') : t('Confirm')}
           </Button>
         </>
@@ -134,35 +172,44 @@ export function UserQuotaDialog(props: UserQuotaDialogProps) {
 
         <div className='space-y-2'>
           <Label>{t('Mode')}</Label>
-          <div className='flex gap-1'>
-            {(['add', 'subtract', 'override'] as const).map((m) => (
-              <Button
-                key={m}
-                type='button'
-                variant='outline'
-                size='sm'
-                className={cn(
-                  mode === m &&
-                    'bg-primary text-primary-foreground hover:bg-primary/90 hover:text-primary-foreground'
-                )}
-                onClick={() => {
-                  setMode(m)
-                  setAmount('')
-                }}
-              >
-                {m === 'add' && t('Add')}
-                {!(m === 'add') && m === 'subtract' && t('Subtract')}
-                {!(m === 'add') && !(m === 'subtract') && t('Override')}
-              </Button>
-            ))}
+          <div className='flex flex-wrap gap-1'>
+            {(['add', 'subtract', 'override', 'credit_grant'] as const)
+              .filter((m) => m !== 'credit_grant' || credit)
+              .map((m) => (
+                <Button
+                  key={m}
+                  type='button'
+                  variant='outline'
+                  size='sm'
+                  className={cn(
+                    mode === m &&
+                      'bg-primary text-primary-foreground hover:bg-primary/90 hover:text-primary-foreground'
+                  )}
+                  onClick={() => {
+                    setMode(m)
+                    setAmount(
+                      m === 'credit_grant'
+                        ? String(quotaUnitsToDollars(credit?.credit_limit ?? 0))
+                        : ''
+                    )
+                  }}
+                >
+                  {m === 'add' && t('Add')}
+                  {m === 'subtract' && t('Subtract')}
+                  {m === 'override' && t('Override')}
+                  {m === 'credit_grant' && t('Credit limit')}
+                </Button>
+              ))}
           </div>
         </div>
 
         <div className='space-y-2'>
-          <Label>
-            {t('Amount')} ({currencyLabel})
+          <Label htmlFor='quota-adjustment-amount'>
+            {mode === 'credit_grant' ? t('Credit limit') : t('Amount')} (
+            {currencyLabel})
           </Label>
           <Input
+            id='quota-adjustment-amount'
             type='number'
             step={tokensOnly ? 1 : 0.000001}
             min={mode === 'override' ? undefined : 0}
@@ -173,7 +220,28 @@ export function UserQuotaDialog(props: UserQuotaDialogProps) {
               if (e.key === 'Enter') handleConfirm()
             }}
           />
+          {mode === 'credit_grant' && creditLimit < minimumLimit && (
+            <p className='text-destructive text-sm'>
+              {t(
+                'Credit limit must cover outstanding credit and any wallet overdraft'
+              )}
+            </p>
+          )}
         </div>
+        {mode === 'credit_grant' && (
+          <div className='space-y-2'>
+            <Label htmlFor='credit-agreement'>
+              {t('Credit agreement reference')}
+            </Label>
+            <Input
+              id='credit-agreement'
+              required
+              maxLength={255}
+              value={reference}
+              onChange={(event) => setReference(event.target.value)}
+            />
+          </div>
+        )}
       </div>
     </Dialog>
   )

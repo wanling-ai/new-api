@@ -273,19 +273,15 @@ func GetTokenUsage(c *gin.Context) {
 	}
 	// 用户额度只在令牌允许时返回；IP 白名单已由 TokenAuthReadOnly 检查。
 	if token.AllowUserQuotaQuery {
-		userQuota, err := model.GetUserQuota(token.UserId, false)
-		var userUsedQuota int
-		if err == nil {
-			userUsedQuota, err = model.GetUserUsedQuota(token.UserId)
-		}
+		available, used, err := model.GetUserBillingBalance(token.UserId)
 		if err != nil {
 			common.SysError(common.LogText("failed to get user quota: %s", err.Error()))
 			common.ApiErrorI18n(c, i18n.MsgTokenGetInfoFailed)
 			return
 		}
 		data["user_quota"] = gin.H{
-			"total_available": userQuota,
-			"total_used":      userUsedQuota,
+			"total_available": available,
+			"total_used":      used,
 		}
 	}
 

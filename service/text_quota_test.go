@@ -1,10 +1,12 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -16,6 +18,7 @@ import (
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	hosttypes "github.com/QuantumNous/new-api/types"
 
@@ -27,6 +30,7 @@ import (
 	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/schema"
 )
 
 // The configured DSNs must point at isolated test databases. Each dialect runs
@@ -1882,6 +1886,17 @@ func TestSubscriptionFundedRequestRecordsCostAccounting(t *testing.T) {
 	var user model.User
 	require.NoError(t, model.DB.First(&user, costUserId).Error)
 	assert.Equal(t, 100_000_000, user.Quota, "the wallet is not charged")
+
+	// Another wallet request has pre-consumed 100 on credit. Even though
+	// credit is available, the active subscription still wins the preference.
+	require.NoError(t, model.DB.Model(&user).Updates(map[string]any{"quota": -100, "credit_limit": 5000}).Error)
+	log = settleCostCase(t, tc, 1.5, "subscription_first")
+	require.NoError(t, model.DB.First(&sub, costSubId).Error)
+	assert.EqualValues(t, 6000, sub.AmountUsed)
+	require.NoError(t, model.DB.First(&user, costUserId).Error)
+	assert.Equal(t, -100, user.Quota)
+	assert.Zero(t, user.CreditUsed)
+	assert.Zero(t, log.CreditConsumed)
 }
 
 // Async task settlement only knows the frozen group ratio, so its adjustment
@@ -1900,4 +1915,245 @@ func TestTaskSettlementDeltaRecordsStandardQuota(t *testing.T) {
 	assert.Equal(t, 600, log.Quota)
 	assert.Equal(t, 300, *log.StandardQuota)
 	assert.Equal(t, 450, *log.CostQuota)
+}
+
+// Use the public billing entry point so wallet selection, token reservations,
+// final usage, credit attribution, and log persistence are exercised together.
+func openCreditTestSession(t *testing.T, reserve int) (*gin.Context, *relaycommon.RelayInfo) {
+	t.Helper()
+	const id = 879
+	seedUser(t, id, 0)
+	seedToken(t, id, id, "credit-billing-key", 250)
+	seedChannel(t, id)
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", id).Update("credit_limit", 100).Error)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+	info := &relaycommon.RelayInfo{
+		UserId: id, TokenId: id, TokenKey: "credit-billing-key", ForcePreConsume: true,
+		UsingGroup: "default", StartTime: time.Now(), OriginModelName: "credit-billing-test",
+		ChannelMeta: &relaycommon.ChannelMeta{ChannelId: id, UpstreamModelName: "credit-billing-test"},
+		PriceData:   hosttypes.PriceData{ModelRatio: 1, CompletionRatio: 1, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}},
+	}
+	info.UserSetting.BillingPreference = "wallet_only"
+	require.Nil(t, PreConsumeBilling(ctx, reserve, info))
+	require.True(t, info.CreditWallet)
+	require.Equal(t, reserve, info.Billing.GetPreConsumedQuota())
+	balance, err := model.GetUserCreditBalance(id)
+	require.NoError(t, err)
+	require.Zero(t, balance.Quota)
+	require.Equal(t, reserve, balance.WalletReserved)
+	return ctx, info
+}
+
+func TestCreditWalletBillsActualTextUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		actual, cash, credit int
+	}{
+		{"lower than estimate", 50, 0, 50},
+		{"matches estimate", 80, 0, 80},
+		{"exceeds remaining credit", 130, -30, 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			truncate(t)
+			ctx, info := openCreditTestSession(t, 80)
+			prev := common.LogConsumeEnabled
+			common.LogConsumeEnabled = false
+			t.Cleanup(func() { common.LogConsumeEnabled = prev })
+			PostTextConsumeQuota(ctx, info, &dto.Usage{PromptTokens: tc.actual, TotalTokens: tc.actual}, nil)
+			require.NoError(t, info.Billing.Settle(tc.actual))
+			info.Billing.Refund(ctx)
+
+			user, err := model.GetUserCreditBalance(info.UserId)
+			require.NoError(t, err)
+			assert.Equal(t, tc.cash, user.Quota)
+			assert.Equal(t, tc.credit, user.CreditUsed)
+			assert.Zero(t, user.WalletReserved)
+			assert.Equal(t, tc.actual, user.UsedQuota)
+			assert.Equal(t, 250-tc.actual, getTokenRemainQuota(t, info.TokenId))
+			log := getLastLog(t)
+			require.NotNil(t, log)
+			assert.Equal(t, tc.actual, log.Quota)
+			assert.Equal(t, tc.credit, log.CreditConsumed)
+			if tc.cash < 0 {
+				_, denied := NewBillingSession(ctx, info, 1)
+				require.NotNil(t, denied)
+				assert.Equal(t, types.ErrorCodeInsufficientUserQuota, denied.GetErrorCode())
+			}
+		})
+	}
+}
+
+func TestCreditWalletRealtimeReservesCumulativeUsage(t *testing.T) {
+	truncate(t)
+	ctx, info := openCreditTestSession(t, 30)
+	info.RelayFormat = types.RelayFormatOpenAIRealtime
+	usage := func(tokens int) *dto.RealtimeUsage {
+		return &dto.RealtimeUsage{TotalTokens: tokens, InputTokens: tokens, InputTokenDetails: dto.InputTokenDetails{TextTokens: tokens}}
+	}
+	for _, observed := range []int{40, 70} {
+		cost, err := PreWssConsumeQuota(ctx, info, usage(observed))
+		require.NoError(t, err)
+		assert.Equal(t, observed, cost)
+		balance, balanceErr := model.GetUserCreditBalance(info.UserId)
+		require.NoError(t, balanceErr)
+		assert.Zero(t, balance.Quota)
+		assert.Equal(t, observed, balance.WalletReserved)
+	}
+	_, err := PreWssConsumeQuota(ctx, info, usage(130))
+	require.Error(t, err)
+	balance, balanceErr := model.GetUserCreditBalance(info.UserId)
+	require.NoError(t, balanceErr)
+	assert.Equal(t, 70, balance.WalletReserved)
+	PostWssConsumeQuota(ctx, info, info.UpstreamModelName, usage(130), nil)
+	user, err := model.GetUserCreditBalance(info.UserId)
+	require.NoError(t, err)
+	assert.Equal(t, -30, user.Quota)
+	assert.Equal(t, 100, user.CreditUsed)
+	assert.Zero(t, user.WalletReserved)
+	assert.Equal(t, 120, getTokenRemainQuota(t, info.TokenId))
+	log := getLastLog(t)
+	require.NotNil(t, log)
+	assert.Equal(t, 130, log.Quota)
+	assert.Equal(t, 100, log.CreditConsumed)
+}
+
+func TestCreditViolationFeeWaitsForRefundAndChargesExcess(t *testing.T) {
+	truncate(t)
+	ctx, info := openCreditTestSession(t, 80)
+	settings := model_setting.GetGrokSettings()
+	old := *settings
+	t.Cleanup(func() { *settings = old })
+	settings.ViolationDeductionEnabled = true
+	settings.ViolationDeductionAmount = 130 / common.QuotaPerUnit
+	info.Billing.Refund(ctx)
+	rejected := types.NewError(errors.New(CSAMViolationMarker), types.ErrorCodeBadResponse)
+	require.True(t, ChargeViolationFeeIfNeeded(ctx, info, rejected))
+	user, err := model.GetUserCreditBalance(info.UserId)
+	require.NoError(t, err)
+	assert.Equal(t, -30, user.Quota)
+	assert.Equal(t, 100, user.CreditUsed)
+	assert.Zero(t, user.WalletReserved)
+	assert.Equal(t, 120, getTokenRemainQuota(t, info.TokenId))
+	log := getLastLog(t)
+	require.NotNil(t, log)
+	assert.Equal(t, 130, log.Quota)
+	assert.Equal(t, 100, log.CreditConsumed)
+}
+
+// Run against isolated tables and multiple SQL connections. Tests of the
+// normal service use an in-memory SQLite database with a single connection.
+func TestMidjourneyRefundAfterPartialCreditRepayment(t *testing.T) {
+	dialect := common.DatabaseType(os.Getenv("TEST_TASK_DB_DIALECT"))
+	var driver gorm.Dialector
+	switch dialect {
+	case "", common.DatabaseTypeSQLite:
+		dialect = common.DatabaseTypeSQLite
+		driver = sqlite.Open(filepath.Join(t.TempDir(), "mj.db") + "?_pragma=busy_timeout(30000)&_pragma=journal_mode(WAL)")
+	case common.DatabaseTypeMySQL:
+		require.NotEmpty(t, os.Getenv("TEST_MYSQL_DSN"))
+		driver = mysql.Open(os.Getenv("TEST_MYSQL_DSN"))
+	case common.DatabaseTypePostgreSQL:
+		require.NotEmpty(t, os.Getenv("TEST_POSTGRES_DSN"))
+		driver = postgres.New(postgres.Config{DSN: os.Getenv("TEST_POSTGRES_DSN"), PreferSimpleProtocol: true})
+	default:
+		t.Fatalf("unsupported dialect %q", dialect)
+	}
+	db, err := gorm.Open(driver, &gorm.Config{NamingStrategy: schema.NamingStrategy{TablePrefix: fmt.Sprintf("mj_%d_", time.Now().UnixNano())}})
+	require.NoError(t, err)
+	pool, err := db.DB()
+	require.NoError(t, err)
+	pool.SetMaxOpenConns(4)
+	t.Cleanup(func() { require.NoError(t, pool.Close()) })
+	oldDB, oldLog := model.DB, model.LOG_DB
+	oldMainType, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
+	model.DB, model.LOG_DB = db, db
+	common.SetDatabaseTypes(dialect, dialect)
+	t.Cleanup(func() { model.DB, model.LOG_DB = oldDB, oldLog; common.SetDatabaseTypes(oldMainType, oldLogType) })
+	tables := []any{&model.User{}, &model.Token{}, &model.Channel{}, &model.Midjourney{}, &model.Log{}, &model.TopUp{}, &model.FundEntry{}}
+	require.NoError(t, db.AutoMigrate(tables...))
+	t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable(tables...)) })
+	var version string
+	versionQuery := "SELECT version()"
+	if dialect == common.DatabaseTypeSQLite {
+		versionQuery = "SELECT sqlite_version()"
+	}
+	require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
+	t.Logf("database: %s %s", dialect, version)
+	_, info := openCreditTestSession(t, 0)
+	require.NoError(t, info.Billing.Settle(0))
+	task := &model.Midjourney{UserId: info.UserId, ChannelId: info.ChannelId, MjId: "credit-mj", Action: "IMAGINE"}
+	prepared, err := PrepareMidjourneyTaskBilling(info, task, 80, true)
+	require.NoError(t, err)
+	funded, err := InsertAndBillMidjourneyTask(info, task, prepared)
+	require.NoError(t, err)
+	require.True(t, funded)
+	model.UpdateUserUsedQuotaAndRequestCount(info.UserId, task.Quota)
+	model.UpdateChannelUsedQuota(info.ChannelId, task.Quota)
+	persisted := getMidjourneyTask(t, task.Id)
+	require.Equal(t, 80, persisted.CreditConsumed)
+
+	// Another job passed the preliminary balance check before this one was
+	// charged. It must never appear in history if the conditional debit loses.
+	rejected := &model.Midjourney{UserId: info.UserId, ChannelId: info.ChannelId, MjId: "rejected-credit-mj", Action: "IMAGINE"}
+	prepared, err = PrepareMidjourneyTaskBilling(info, rejected, 80, true)
+	require.NoError(t, err)
+	funded, err = InsertAndBillMidjourneyTask(info, rejected, prepared)
+	require.ErrorIs(t, err, model.ErrLegacyQuotaInsufficient)
+	assert.False(t, funded)
+	assert.Nil(t, model.GetByMJId(info.UserId, rejected.MjId))
+	assert.Equal(t, 170, getTokenRemainQuota(t, info.TokenId))
+	order := model.TopUp{UserId: info.UserId, TradeNo: "mj-partial-repayment", PaymentProvider: model.PaymentProviderCreem, Amount: 50, Status: common.TopUpStatusPending}
+	require.NoError(t, order.Insert())
+	require.NoError(t, model.ManualCompleteTopUp(order.TradeNo, ""))
+	previous := persisted.Status
+	persisted.Status, persisted.Progress = "FAILURE", "100%"
+	won, err := persisted.UpdateWithStatus(previous)
+	require.NoError(t, err)
+	require.True(t, won)
+
+	// Independent workers each read the same persisted charge before either
+	// can post. The loser observes a cleared marker and writes no refund log.
+	blocker := db.Begin()
+	require.NoError(t, blocker.Error)
+	require.NoError(t, blocker.Model(&model.Midjourney{}).Where("id = ?", task.Id).UpdateColumn("quota", gorm.Expr("quota")).Error)
+	start := make(chan struct{})
+	done := make(chan bool, 2)
+	for range 2 {
+		attempt := getMidjourneyTask(t, task.Id)
+		go func() {
+			<-start
+			done <- RefundMidjourneyQuota(t.Context(), &attempt, "Composition failed")
+		}()
+	}
+	close(start)
+	// Both workers must reach the conditional UPDATE on independent SQL
+	// connections before releasing the task row locked by the third.
+	assert.Eventually(t, func() bool { return pool.Stats().InUse >= 3 }, 5*time.Second, 5*time.Millisecond)
+	require.NoError(t, blocker.Commit().Error)
+	for range 2 {
+		require.True(t, <-done)
+	}
+	// A stale provider update must never put a refunded charge back on the task.
+	persisted.PromptEn = "late metadata"
+	_, err = persisted.UpdateWithStatus("FAILURE")
+	require.NoError(t, err)
+	assert.Zero(t, getMidjourneyTask(t, task.Id).Quota)
+	user, err := model.GetUserCreditBalance(info.UserId)
+	require.NoError(t, err)
+	assert.Equal(t, 50, user.Quota)
+	assert.Zero(t, user.CreditUsed)
+	assert.Equal(t, 50, user.CreditSettled)
+	assert.Zero(t, user.UsedQuota)
+	assert.Zero(t, getChannelUsedQuota(t, info.ChannelId))
+	_, requests := getUserUsageAccounting(t, info.UserId)
+	assert.Equal(t, 1, requests)
+	var refundLogs int64
+	require.NoError(t, db.Model(&model.Log{}).Where("type = ?", model.LogTypeRefund).Count(&refundLogs).Error)
+	assert.EqualValues(t, 1, refundLogs)
+	assert.Equal(t, 250, getTokenRemainQuota(t, info.TokenId))
+	log := getLastLog(t)
+	require.NotNil(t, log)
+	assert.Equal(t, 30, log.CreditConsumed)
+	assert.Equal(t, 50, getMidjourneyTask(t, task.Id).CreditConsumed)
 }

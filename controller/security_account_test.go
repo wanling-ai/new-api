@@ -448,6 +448,9 @@ func TestSecurityAccountProfileReadsPasswordStatusInOneQuery(t *testing.T) {
 			require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
 			require.True(t, result.Success, response.Body.String())
 			assert.Equal(t, hasPassword, result.Data["has_password"])
+			for _, field := range []string{"credit_limit", "credit_used", "credit_settled"} {
+				assert.Equal(t, float64(0), result.Data[field], field)
+			}
 			assert.NotContains(t, result.Data, "password")
 			assert.NotContains(t, result.Data, "access_token")
 			assert.NotContains(t, result.Data, "remark")

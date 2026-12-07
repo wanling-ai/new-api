@@ -30,12 +30,12 @@ import (
 type BillingSession struct {
 	relayInfo        *relaycommon.RelayInfo
 	funding          FundingSource
-	preConsumedQuota int   // 实际预扣额度（信任用户可能为 0）
+	preConsumedQuota int   // 实际预扣额度
 	tokenConsumed    int   // 令牌额度实际扣减量
 	extraReserved    int   // 发送前补充预扣的额度（订阅退款时需要单独回滚）
 	trusted          bool  // 是否命中信任额度旁路
 	fundingSettled   bool  // funding.Settle 已成功，资金来源已提交
-	fundingErr       error // 提交结果不明，禁止重扣或退掉其他请求的占用
+	fundingErr       error // 提交结果不明，禁止重复结算或退款
 	settled          bool  // Settle 全部完成（资金 + 令牌）
 	refunded         bool  // Refund 已调用
 	refundDone       chan struct{}
@@ -59,19 +59,17 @@ func (s *BillingSession) Settle(actualQuota int) error {
 	}
 	delta := actualQuota - s.preConsumedQuota
 	if !s.fundingSettled {
-		if wallet, ok := s.funding.(*WalletFunding); ok && wallet.credit {
-			credit, err := model.SettleCreditWallet(wallet.userId, wallet.consumed, actualQuota)
-			if err != nil {
-				if errors.Is(err, model.ErrCreditCommitUncertain) {
+		wallet, isWallet := s.funding.(*WalletFunding)
+		if delta != 0 || isWallet {
+			if err := s.funding.Settle(delta); err != nil {
+				if errors.Is(err, model.ErrWalletCommitUncertain) {
 					s.fundingErr = err
 				}
 				return err
 			}
-			s.relayInfo.CreditConsumed = credit
-		} else if delta != 0 {
-			if err := s.funding.Settle(delta); err != nil {
-				return err
-			}
+		}
+		if isWallet {
+			s.relayInfo.CreditConsumed = wallet.creditConsumed
 		}
 		s.fundingSettled = true
 	}
@@ -355,7 +353,7 @@ func (s *BillingSession) reserveToken(delta int) error {
 // shouldTrust 统一信任额度检查，适用于钱包和订阅。
 func (s *BillingSession) shouldTrust(c *gin.Context) bool {
 	// 异步任务（ForcePreConsume=true）必须预扣全额，不允许信任旁路
-	if s.relayInfo.ForcePreConsume || s.relayInfo.CreditWallet {
+	if s.relayInfo.ForcePreConsume {
 		return false
 	}
 
@@ -448,10 +446,9 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 
 		session := &BillingSession{
 			relayInfo: relayInfo,
-			funding:   &WalletFunding{userId: relayInfo.UserId, credit: hasCredit},
+			funding:   &WalletFunding{userId: relayInfo.UserId},
 			lang:      i18n.StatedLang(c),
 		}
-		relayInfo.CreditWallet = hasCredit
 		if apiErr := session.preConsume(c, preConsumedQuota); apiErr != nil {
 			return nil, apiErr
 		}
@@ -460,7 +457,6 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 	}
 
 	trySubscription := func() (*BillingSession, *types.NewAPIError) {
-		relayInfo.CreditWallet = false
 		subConsume := int64(preConsumedQuota)
 		if subConsume <= 0 {
 			subConsume = 1

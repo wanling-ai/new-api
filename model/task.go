@@ -583,13 +583,13 @@ func (t *Task) UpdateQuota() error {
 	return DB.Model(t).Select("quota", "private_data").Updates(t).Error
 }
 
-// InsertWithWalletCredit publishes the refundable charge and token debit
+// InsertWithWalletSettlement publishes the refundable charge and token debit
 // together. Polling starts as soon as a task row exists.
-func (t *Task) InsertWithWalletCredit(ctx context.Context, reserved, tokenReserved int, tokenKey string, omitColumns ...string) error {
+func (t *Task) InsertWithWalletSettlement(ctx context.Context, prepaid, tokenReserved int, tokenKey string, omitColumns ...string) error {
 	tokenID := t.PrivateData.TokenId
 	tokenDelta := t.Quota - tokenReserved
-	err := creditWalletTransaction(DB.WithContext(ctx), func(tx *gorm.DB) error {
-		credit, err := settleCreditWalletTx(tx, t.UserId, reserved, t.Quota, false)
+	err := walletTransaction(DB.WithContext(ctx), func(tx *gorm.DB) error {
+		credit, err := settleWalletQuotaTx(tx, t.UserId, prepaid, t.Quota, false)
 		if err != nil {
 			return err
 		}
@@ -605,9 +605,7 @@ func (t *Task) InsertWithWalletCredit(ctx context.Context, reserved, tokenReserv
 		t.PrivateData.CreditConsumed = 0
 		return err
 	}
-	if err := invalidateUserCache(t.UserId); err != nil {
-		common.SysError(err.Error())
-	}
+	syncWalletQuotaCache(t.UserId, prepaid-t.Quota+t.PrivateData.CreditConsumed, "task settlement")
 	if common.RedisEnabled && tokenID > 0 && tokenDelta != 0 {
 		if _, err := cacheApplyTokenQuotaDelta(tokenID, tokenKey, -int64(tokenDelta)); err != nil {
 			common.SysError(err.Error())
@@ -643,7 +641,7 @@ func refundTaskWallet(row any, rowID int64, userID, quota, refund, credit int, s
 	if err != nil || !won {
 		return false, 0, err
 	}
-	syncCreditUserQuotaCache(userID, refund-reduced, "task refund")
+	syncWalletQuotaCache(userID, refund-reduced, "task refund")
 	return true, reduced, nil
 }
 
@@ -702,7 +700,7 @@ func refundTerminalTask(ctx context.Context, userID, quota, creditUsed, tokenID,
 		return false, 0, err
 	}
 	if subscriptionID == 0 {
-		syncCreditUserQuotaCache(userID, quota-credit, "task refund")
+		syncWalletQuotaCache(userID, quota-credit, "task refund")
 	}
 	if common.RedisEnabled && tokenID > 0 {
 		if token, err := GetTokenById(tokenID); err == nil {

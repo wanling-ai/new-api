@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -60,62 +59,26 @@ func PrepareMidjourneyTaskBilling(relayInfo *relaycommon.RelayInfo, task *model.
 	return true, nil
 }
 
-// InsertAndBillMidjourneyTask keeps a credit-funded task invisible to pollers
-// until its charge has committed. Ordinary wallets retain their cache/batch path.
+// InsertAndBillMidjourneyTask keeps the task invisible to pollers until its charge commits.
 func InsertAndBillMidjourneyTask(info *relaycommon.RelayInfo, task *model.Midjourney, prepared bool) (bool, error) {
-	if prepared && info.CreditWallet {
-		var tokenID int
-		if !info.IsPlayground {
-			tokenID = info.TokenId
-		}
-		if err := task.InsertWithWalletCredit(tokenID, info.TokenKey); err != nil {
-			return false, err
-		}
-		info.CreditConsumed += task.CreditConsumed
-		if task.Quota > 0 {
-			checkAndSendQuotaNotify(info, task.Quota, 0)
-		}
-		return true, nil
-	}
-	if err := task.Insert(); err != nil {
-		return false, err
-	}
-	return SettleMidjourneyTaskBilling(info, task, prepared)
-}
-
-// SettleMidjourneyTaskBilling charges a persisted legacy task and records the applied stages.
-func SettleMidjourneyTaskBilling(relayInfo *relaycommon.RelayInfo, task *model.Midjourney, prepared bool) (bool, error) {
 	if !prepared {
-		return false, nil
+		return false, task.Insert()
 	}
-	if relayInfo == nil {
+	if info == nil {
 		return false, errors.New("relay info is nil")
 	}
-	if task == nil || task.Id == 0 {
-		return false, errors.New("Midjourney task must be persisted before billing")
+	var tokenID int
+	if !info.IsPlayground {
+		tokenID = info.TokenId
 	}
-
-	creditBefore := relayInfo.CreditConsumed
-	result, billingErr := postConsumeQuotaWithResult(relayInfo, task.Quota, 0, true, model.ChargeLegacyWallet)
-	if !result.FundingApplied {
-		task.Quota = 0
-		task.TokenId = 0
-		task.BillingChannelId = 0
-		if updateErr := task.UpdateBillingState(); updateErr != nil {
-			return false, errors.Join(billingErr, fmt.Errorf("clear Midjourney billing state: %w", updateErr))
-		}
-		return false, billingErr
+	if err := task.InsertWithWalletCharge(tokenID, info.TokenKey); err != nil {
+		return false, err
 	}
-
-	task.CreditConsumed = relayInfo.CreditConsumed - creditBefore
-	task.TokenId = 0
-	if result.TokenApplied {
-		task.TokenId = relayInfo.TokenId
+	info.CreditConsumed += task.CreditConsumed
+	if task.Quota > 0 {
+		checkAndSendQuotaNotify(info, task.Quota, 0)
 	}
-	if updateErr := task.UpdateBillingState(); updateErr != nil {
-		return true, errors.Join(billingErr, fmt.Errorf("update Midjourney billing state: %w", updateErr))
-	}
-	return true, billingErr
+	return true, nil
 }
 
 // RefundMidjourneyQuota reverses every accounting element recorded for a billed legacy task.

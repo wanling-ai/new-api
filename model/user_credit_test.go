@@ -53,12 +53,12 @@ func TestSetUserCreditLimitAccountsForReservations(t *testing.T) {
 	truncateTables(t)
 	const id, used, pending = 641, 3000, 2000
 	seedCreditUser(t, id, 10000, used, 0)
-	ok, err := ReserveCreditWallet(id, pending, true)
+	ok, err := TryReserveUserQuota(id, pending)
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.ErrorIs(t, SetUserCreditLimit(id, 4999), ErrCreditLimitBelowUsed)
 	require.NoError(t, SetUserCreditLimit(id, used+pending))
-	credit, err := SettleCreditWallet(id, pending, pending)
+	credit, err := SettleWalletQuota(id, pending, pending)
 	require.NoError(t, err)
 	require.Equal(t, pending, credit)
 	require.ErrorIs(t, SetUserCreditLimit(id, 0), ErrCreditLimitBelowUsed)
@@ -68,7 +68,6 @@ func TestSetUserCreditLimitAccountsForReservations(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, balance.CreditLimit)
 	require.Zero(t, balance.CreditUsed)
-	require.Zero(t, balance.WalletReserved)
 	require.Zero(t, balance.Quota)
 }
 
@@ -76,19 +75,18 @@ func TestCreditSettlementCapsAtRemainingCredit(t *testing.T) {
 	truncateTables(t)
 	const id = 626
 	seedCreditUser(t, id, 5000, 3000, 0)
-	ok, err := ReserveCreditWallet(id, 2000, true)
+	ok, err := TryReserveUserQuota(id, 2000)
 	require.NoError(t, err)
 	require.True(t, ok)
 
-	credit, err := SettleCreditWallet(id, 2000, 4000)
+	credit, err := SettleWalletQuota(id, 2000, 4000)
 	require.NoError(t, err)
 	require.Equal(t, 2000, credit)
 	balance, err := GetUserCreditBalance(id)
 	require.NoError(t, err)
 	require.Equal(t, 5000, balance.CreditUsed)
 	require.Equal(t, -2000, balance.Quota)
-	require.Zero(t, balance.WalletReserved)
-	ok, err = ReserveCreditWallet(id, 1, true)
+	ok, err = TryReserveUserQuota(id, 1)
 	require.NoError(t, err)
 	require.False(t, ok)
 
@@ -258,7 +256,7 @@ func TestChargeLegacyWallet_CountsPendingOverdraft(t *testing.T) {
 	require.EqualValues(t, 2000, user.CreditUsed)
 }
 
-func TestChargeLegacyWallet_NoCreditKeepsBatchQuotaUpdates(t *testing.T) {
+func TestChargeLegacyWallet_PostsPrepaidQuotaImmediately(t *testing.T) {
 	wasEnabled := common.BatchUpdateEnabled
 	common.BatchUpdateEnabled = true
 	t.Cleanup(func() {
@@ -283,10 +281,6 @@ func TestChargeLegacyWallet_NoCreditKeepsBatchQuotaUpdates(t *testing.T) {
 			require.Zero(t, credit)
 			quota, err := GetUserQuota(id, true)
 			require.NoError(t, err)
-			require.Zero(t, quota)
-			batchUpdate()
-			quota, err = GetUserQuota(id, true)
-			require.NoError(t, err)
 			require.EqualValues(t, 500, quota)
 			available, err := GetLegacyWalletAvailableQuota(id)
 			require.NoError(t, err)
@@ -295,40 +289,38 @@ func TestChargeLegacyWallet_NoCreditKeepsBatchQuotaUpdates(t *testing.T) {
 	}
 }
 
-func TestReserveCreditWalletSharesCashAndRemainingCredit(t *testing.T) {
+func TestReserveWalletSharesCashAndRemainingCredit(t *testing.T) {
 	truncateTables(t)
 	const id = 631
 	seedCreditUser(t, id, 5000, 1000, 0)
 	require.NoError(t, DB.Model(&User{}).Where("id = ?", id).Update("quota", 1000).Error)
 
-	ok, err := ReserveCreditWallet(id, 4000, true)
+	ok, err := TryReserveUserQuota(id, 4000)
 	require.NoError(t, err)
 	require.True(t, ok)
-	ok, err = ReserveCreditWallet(id, 1001, true)
+	ok, err = TryReserveUserQuota(id, 1001)
 	require.NoError(t, err)
 	require.False(t, ok)
-	ok, err = ReserveCreditWallet(id, 1000, true)
+	ok, err = TryReserveUserQuota(id, 1000)
 	require.NoError(t, err)
 	require.True(t, ok)
 
 	balance, err := GetUserCreditBalance(id)
 	require.NoError(t, err)
-	require.Equal(t, 1000, balance.Quota)
+	require.Equal(t, -4000, balance.Quota)
 	require.Equal(t, 1000, balance.CreditUsed)
-	require.Equal(t, 5000, balance.WalletReserved)
 	require.Zero(t, balance.AvailableWalletQuota())
 
-	credit, err := SettleCreditWallet(id, 4000, 2000)
+	credit, err := SettleWalletQuota(id, 4000, 2000)
 	require.NoError(t, err)
-	require.Equal(t, 1000, credit)
-	credit, err = SettleCreditWallet(id, 1000, 0)
+	require.Equal(t, 2000, credit)
+	credit, err = SettleWalletQuota(id, 1000, 0)
 	require.NoError(t, err)
 	require.Zero(t, credit)
 	balance, err = GetUserCreditBalance(id)
 	require.NoError(t, err)
-	require.Zero(t, balance.Quota)
-	require.Equal(t, 2000, balance.CreditUsed)
-	require.Zero(t, balance.WalletReserved)
+	require.Equal(t, 1000, balance.Quota)
+	require.Equal(t, 3000, balance.CreditUsed)
 	require.Equal(t, 3000, balance.AvailableWalletQuota())
 }
 
@@ -371,23 +363,15 @@ func TestGrantUsesCommittedPrepaidBalance(t *testing.T) {
 	useUserCacheMiniRedis(t)
 	common.BatchUpdateEnabled = true
 	u := createReserveTestUser(t, 100)
-	_, err := GetUserCache(u.Id)
+	ok, err := TryReserveUserQuota(u.Id, 60)
 	require.NoError(t, err)
-	// The shared Redis reservation is visible here while the other
-	// gateway has yet to post its native SQL batch.
-	result, err := cacheTryReserveUserQuota(u.Id, 60)
-	require.NoError(t, err)
-	require.Equal(t, cacheQuotaOK, result)
-	require.Error(t, SetUserCreditLimit(u.Id, 50))
-	var row User
-	require.NoError(t, DB.First(&row, u.Id).Error)
-	require.Zero(t, row.CreditLimit)
-	require.NoError(t, decreaseUserQuota(u.Id, 60))
+	require.True(t, ok)
+	require.Equal(t, 40, getUserQuotaFromDB(t, u.Id))
 	require.NoError(t, SetUserCreditLimit(u.Id, 50))
-	ok, err := ReserveCreditWallet(u.Id, 91, true)
+	ok, err = TryReserveUserQuota(u.Id, 91)
 	require.NoError(t, err)
 	require.False(t, ok)
-	ok, err = ReserveCreditWallet(u.Id, 90, true)
+	ok, err = TryReserveUserQuota(u.Id, 90)
 	require.NoError(t, err)
 	require.True(t, ok)
 }

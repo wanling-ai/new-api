@@ -22,23 +22,23 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// InsertCreditTask commits the wallet and token charges before the poller
+// InsertWalletTask commits the wallet and token charges before the poller
 // can see the task. A rolled back insert leaves the reservation refundable.
-func (s *BillingSession) InsertCreditTask(ctx context.Context, task *model.Task, omitColumns ...string) error {
+func (s *BillingSession) InsertWalletTask(ctx context.Context, task *model.Task, omitColumns ...string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.fundingErr != nil {
 		return s.fundingErr
 	}
 	wallet, ok := s.funding.(*WalletFunding)
-	if !ok || !wallet.credit || s.fundingSettled || s.refunded {
-		return errors.New("credit wallet session is not available for task settlement")
+	if !ok || s.fundingSettled || s.refunded {
+		return errors.New("wallet session is not available for task settlement")
 	}
 	if s.relayInfo.IsPlayground {
 		task.PrivateData.TokenId = 0
 	}
-	if err := task.InsertWithWalletCredit(ctx, wallet.consumed, s.tokenConsumed, s.relayInfo.TokenKey, omitColumns...); err != nil {
-		if errors.Is(err, model.ErrCreditCommitUncertain) {
+	if err := task.InsertWithWalletSettlement(ctx, wallet.consumed, s.tokenConsumed, s.relayInfo.TokenKey, omitColumns...); err != nil {
+		if errors.Is(err, model.ErrWalletCommitUncertain) {
 			s.fundingErr = err
 		}
 		return err

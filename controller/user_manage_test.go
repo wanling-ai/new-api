@@ -772,7 +772,7 @@ func TestEnterpriseCreditGrantPurchaseAndFailedTask(t *testing.T) {
 	info, err := bill("credit-task", 350, &first)
 	require.NoError(t, err)
 	require.Equal(t, service.BillingSourceWallet, info.BillingSource)
-	check := func(wallet, debt, repaid, reserved int) {
+	check := func(wallet, debt, repaid int) {
 		t.Helper()
 		u, err := model.GetSelfUserById(customer.Id)
 		require.NoError(t, err)
@@ -780,17 +780,16 @@ func TestEnterpriseCreditGrantPurchaseAndFailedTask(t *testing.T) {
 		assert.EqualValues(t, wallet, public["quota"])
 		assert.EqualValues(t, debt, public["credit_used"])
 		assert.EqualValues(t, repaid, public["credit_settled"])
-		assert.EqualValues(t, reserved, public["wallet_reserved"])
 		assert.EqualValues(t, 1000, public["credit_limit"])
 	}
-	check(200, 0, 0, 350)
+	check(-150, 0, 0)
 	require.False(t, grant(common.RoleAdminUser, 149, "CR-2"))
 	_, err = bill("over-limit", 851, &second)
 	require.Error(t, err)
 	// The final cost exceeds all available funding. Post the full amount already
 	// delivered, converting only the credit covered by the account limit.
 	require.NoError(t, service.SettleBilling(ctx, info, 1350))
-	check(-150, 1000, 0, 0)
+	check(-150, 1000, 0)
 	require.EqualValues(t, 1000, info.CreditConsumed)
 	_, err = bill("after-overdraft", 1, &second)
 	require.Error(t, err)
@@ -812,11 +811,11 @@ func TestEnterpriseCreditGrantPurchaseAndFailedTask(t *testing.T) {
 		require.True(t, done)
 	}
 	buy("paid-90", 100, 90)
-	check(-150, 900, 100, 0)
+	check(-150, 900, 100)
 	buy("paid-1100", 1100, 1100)
-	check(50, 0, 1000, 0)
+	check(50, 0, 1000)
 	require.True(t, service.RefundTaskQuota(ctx, &task, "failed"))
-	check(1400, 0, 1000, 0)
+	check(1400, 0, 1000)
 	require.NoError(t, db.First(&first, first.Id).Error)
 	assert.Equal(t, 2000, first.RemainQuota)
 }
@@ -844,7 +843,7 @@ func TestEnterpriseCreditReservationsAcrossConnections(t *testing.T) {
 	for range attempts {
 		go func() {
 			<-start
-			ok, err := model.ReserveCreditWallet(customer.Id, 25, true)
+			ok, err := model.TryReserveUserQuota(customer.Id, 25)
 			results <- result{ok, err}
 		}()
 	}
@@ -860,17 +859,16 @@ func TestEnterpriseCreditReservationsAcrossConnections(t *testing.T) {
 	require.Equal(t, 4, admitted)
 	balance, err := model.GetUserCreditBalance(customer.Id)
 	require.NoError(t, err)
-	require.Equal(t, 100, balance.WalletReserved)
+	require.Equal(t, -60, balance.Quota)
 	require.Zero(t, balance.AvailableWalletQuota())
 
 	for _, actual := range []int{25, 0, 25, 0} {
-		_, err := model.SettleCreditWallet(customer.Id, 25, actual)
+		_, err := model.SettleWalletQuota(customer.Id, 25, actual)
 		require.NoError(t, err)
 	}
 	balance, err = model.GetUserCreditBalance(customer.Id)
 	require.NoError(t, err)
-	require.Zero(t, balance.Quota)
-	require.Zero(t, balance.WalletReserved)
-	require.Equal(t, 10, balance.CreditUsed)
+	require.Equal(t, 25, balance.Quota)
+	require.Equal(t, 35, balance.CreditUsed)
 	require.Equal(t, 50, balance.AvailableWalletQuota())
 }

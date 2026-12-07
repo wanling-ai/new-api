@@ -87,7 +87,7 @@ func SettleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuo
 		}
 
 		err := relayInfo.Billing.Settle(actualQuota)
-		if errors.Is(err, model.ErrCreditSettlementRolledBack) {
+		if errors.Is(err, model.ErrWalletSettlementRolledBack) {
 			err = relayInfo.Billing.Settle(actualQuota)
 		}
 		if err != nil {

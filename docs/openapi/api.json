@@ -5534,13 +5534,6 @@
             "readOnly": true,
             "description": "累计通过回款核销的授信额度"
           },
-          "wallet_reserved": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0,
-            "readOnly": true,
-            "description": "授信账户的在途预扣总额。它占用可用额度，结算后才计入实际余额或欠款。"
-          },
           "used_quota": {
             "type": "integer"
           },

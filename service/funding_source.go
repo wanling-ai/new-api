@@ -33,9 +33,9 @@ type FundingSource interface {
 var ErrInsufficientWalletQuota = errors.New("wallet quota insufficient")
 
 type WalletFunding struct {
-	userId   int
-	credit   bool
-	consumed int // 实际预扣的用户额度
+	userId         int
+	creditConsumed int
+	consumed       int // 实际预扣的用户额度
 }
 
 func (w *WalletFunding) Source() string { return BillingSourceWallet }
@@ -50,13 +50,10 @@ func (w *WalletFunding) reserve(amount int, requireAvailable bool) error {
 	}
 	var reserved bool
 	var err error
-	switch {
-	case w.credit:
-		reserved, err = model.ReserveCreditWallet(w.userId, amount, requireAvailable)
-	case requireAvailable:
+	if requireAvailable {
 		reserved, err = model.TryReserveUserQuota(w.userId, amount)
-	default:
-		err = model.DecreaseUserQuota(w.userId, amount, false)
+	} else {
+		err = model.DecreaseUserQuota(w.userId, amount, true)
 		reserved = err == nil
 	}
 	if err != nil {
@@ -71,13 +68,11 @@ func (w *WalletFunding) reserve(amount int, requireAvailable bool) error {
 }
 
 func (w *WalletFunding) Settle(delta int) error {
-	if delta == 0 {
-		return nil
+	credit, err := model.SettleWalletQuota(w.userId, w.consumed, w.consumed+delta)
+	if err == nil {
+		w.creditConsumed = credit
 	}
-	if delta > 0 {
-		return model.DecreaseUserQuota(w.userId, delta, false)
-	}
-	return model.IncreaseUserQuota(w.userId, -delta, false)
+	return err
 }
 
 func (w *WalletFunding) Refund() error {
@@ -88,20 +83,12 @@ func (w *WalletFunding) release(amount int) error {
 	if amount <= 0 {
 		return nil
 	}
-	if w.credit {
-		_, err := model.SettleCreditWallet(w.userId, amount, 0)
-		if errors.Is(err, model.ErrCreditSettlementRolledBack) {
-			_, err = model.SettleCreditWallet(w.userId, amount, 0)
-		}
-		if err != nil {
-			return err
-		}
-	} else {
-		// IncreaseUserQuota 是 quota += N 的非幂等操作，不能重试，否则会多退额度。
-		// 订阅的 RefundSubscriptionPreConsume 有 requestId 幂等保护所以可以重试。
-		if err := model.IncreaseUserQuota(w.userId, amount, false); err != nil {
-			return err
-		}
+	_, err := model.SettleWalletQuota(w.userId, amount, 0)
+	if errors.Is(err, model.ErrWalletSettlementRolledBack) {
+		_, err = model.SettleWalletQuota(w.userId, amount, 0)
+	}
+	if err != nil {
+		return err
 	}
 	w.consumed -= amount
 	return nil

@@ -1936,12 +1936,10 @@ func openCreditTestSession(t *testing.T, reserve int) (*gin.Context, *relaycommo
 	}
 	info.UserSetting.BillingPreference = "wallet_only"
 	require.Nil(t, PreConsumeBilling(ctx, reserve, info))
-	require.True(t, info.CreditWallet)
 	require.Equal(t, reserve, info.Billing.GetPreConsumedQuota())
 	balance, err := model.GetUserCreditBalance(id)
 	require.NoError(t, err)
-	require.Zero(t, balance.Quota)
-	require.Equal(t, reserve, balance.WalletReserved)
+	require.Equal(t, -reserve, balance.Quota)
 	return ctx, info
 }
 
@@ -1968,7 +1966,6 @@ func TestCreditWalletBillsActualTextUsage(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tc.cash, user.Quota)
 			assert.Equal(t, tc.credit, user.CreditUsed)
-			assert.Zero(t, user.WalletReserved)
 			assert.Equal(t, tc.actual, user.UsedQuota)
 			assert.Equal(t, 250-tc.actual, getTokenRemainQuota(t, info.TokenId))
 			log := getLastLog(t)
@@ -1997,20 +1994,18 @@ func TestCreditWalletRealtimeReservesCumulativeUsage(t *testing.T) {
 		assert.Equal(t, observed, cost)
 		balance, balanceErr := model.GetUserCreditBalance(info.UserId)
 		require.NoError(t, balanceErr)
-		assert.Zero(t, balance.Quota)
-		assert.Equal(t, observed, balance.WalletReserved)
+		assert.Equal(t, -observed, balance.Quota)
 	}
 	_, err := PreWssConsumeQuota(ctx, info, usage(130))
 	require.Error(t, err)
 	balance, balanceErr := model.GetUserCreditBalance(info.UserId)
 	require.NoError(t, balanceErr)
-	assert.Equal(t, 70, balance.WalletReserved)
+	assert.Equal(t, -70, balance.Quota)
 	PostWssConsumeQuota(ctx, info, info.UpstreamModelName, usage(130), nil)
 	user, err := model.GetUserCreditBalance(info.UserId)
 	require.NoError(t, err)
 	assert.Equal(t, -30, user.Quota)
 	assert.Equal(t, 100, user.CreditUsed)
-	assert.Zero(t, user.WalletReserved)
 	assert.Equal(t, 120, getTokenRemainQuota(t, info.TokenId))
 	log := getLastLog(t)
 	require.NotNil(t, log)
@@ -2033,7 +2028,6 @@ func TestCreditViolationFeeWaitsForRefundAndChargesExcess(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, -30, user.Quota)
 	assert.Equal(t, 100, user.CreditUsed)
-	assert.Zero(t, user.WalletReserved)
 	assert.Equal(t, 120, getTokenRemainQuota(t, info.TokenId))
 	log := getLastLog(t)
 	require.NotNil(t, log)

@@ -514,7 +514,6 @@ func buildSelfUserData(user *model.User) map[string]any {
 		"credit_limit":      user.CreditLimit,
 		"credit_used":       user.CreditUsed,
 		"credit_settled":    user.CreditSettled,
-		"wallet_reserved":   user.WalletReserved,
 		"used_quota":        user.UsedQuota,
 		"request_count":     user.RequestCount,
 		"aff_code":          user.AffCode,

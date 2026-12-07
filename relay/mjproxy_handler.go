@@ -222,7 +222,6 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 		}
 	}
 
-	info.CreditWallet = wallet.CreditLimit > 0
 	if wallet.AvailableWalletQuota() < priceData.Quota {
 		return &dto.MidjourneyResponse{
 			Code:        4,
@@ -550,7 +549,6 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 		}
 	}
 
-	relayInfo.CreditWallet = wallet.CreditLimit > 0
 	if consumeQuota && wallet.AvailableWalletQuota() < priceData.Quota {
 		return &dto.MidjourneyResponse{
 			Code:        4,

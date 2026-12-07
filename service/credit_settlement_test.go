@@ -25,7 +25,7 @@ func creditSession(t *testing.T, userID, amount int) (*gin.Context, *BillingSess
 	return c, session
 }
 
-func TestCreditSettlementSeparatesPendingRequests(t *testing.T) {
+func TestCreditSettlementFollowsForkWithPendingRequests(t *testing.T) {
 	truncate(t)
 	const userID = 9541
 	seedUser(t, userID, 50)
@@ -38,10 +38,9 @@ func TestCreditSettlementSeparatesPendingRequests(t *testing.T) {
 
 	balance, err := model.GetUserCreditBalance(userID)
 	require.NoError(t, err)
-	require.Equal(t, 10, balance.Quota)
-	require.Zero(t, balance.CreditUsed)
-	require.Zero(t, balance.WalletReserved)
-	require.Zero(t, completed.relayInfo.CreditConsumed)
+	require.Equal(t, 30, balance.Quota)
+	require.Equal(t, 20, balance.CreditUsed)
+	require.Equal(t, 20, completed.relayInfo.CreditConsumed)
 }
 
 func TestCreditSettlementCanRetryAfterPostingFailure(t *testing.T) {
@@ -57,9 +56,8 @@ func TestCreditSettlementCanRetryAfterPostingFailure(t *testing.T) {
 	require.Error(t, session.Settle(35))
 	balance, err := model.GetUserCreditBalance(userID)
 	require.NoError(t, err)
-	require.Equal(t, 7, balance.Quota)
+	require.Equal(t, -23, balance.Quota)
 	require.Zero(t, balance.CreditUsed)
-	require.Equal(t, 30, balance.WalletReserved)
 
 	require.NoError(t, model.DB.Exec("DROP TRIGGER test_fail_credit_posting").Error)
 	require.NoError(t, session.Settle(35))
@@ -68,7 +66,6 @@ func TestCreditSettlementCanRetryAfterPostingFailure(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, balance.Quota)
 	require.Equal(t, 28, balance.CreditUsed)
-	require.Zero(t, balance.WalletReserved)
 	require.Equal(t, 28, session.relayInfo.CreditConsumed)
 }
 
@@ -88,18 +85,16 @@ func TestCreditTopUpRepaysOnlySettledDebtDuringReservation(t *testing.T) {
 
 	balance, err := model.GetUserCreditBalance(userID)
 	require.NoError(t, err)
-	require.Equal(t, 10, balance.Quota)
+	require.Equal(t, -40, balance.Quota)
 	require.Zero(t, balance.CreditUsed)
 	require.Equal(t, 30, balance.CreditSettled)
-	require.Equal(t, 50, balance.WalletReserved)
 
 	record := makeTask(userID, 0, 25, 0, BillingSourceWallet, 0)
-	require.NoError(t, task.InsertCreditTask(t.Context(), record))
+	require.NoError(t, task.InsertWalletTask(t.Context(), record))
 	require.NoError(t, task.Settle(25))
 	require.Equal(t, 15, record.PrivateData.CreditConsumed)
 	balance, err = model.GetUserCreditBalance(userID)
 	require.NoError(t, err)
-	require.Zero(t, balance.WalletReserved)
 	require.Equal(t, 15, balance.CreditUsed)
 	require.Zero(t, balance.Quota)
 
@@ -116,7 +111,7 @@ func TestCreditTaskPublishesOnlyAfterTokenDeltaIsCharged(t *testing.T) {
 	c, info := openCreditTestSession(t, 80)
 	session := info.Billing.(*BillingSession)
 	record := makeTask(info.UserId, info.ChannelId, 120, info.TokenId, BillingSourceWallet, 0)
-	require.NoError(t, session.InsertCreditTask(t.Context(), record))
+	require.NoError(t, session.InsertWalletTask(t.Context(), record))
 	require.Equal(t, 130, getTokenRemainQuota(t, info.TokenId))
 
 	require.NoError(t, SettleBilling(c, info, 120))

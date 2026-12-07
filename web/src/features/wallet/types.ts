@@ -232,7 +232,6 @@ export interface UserWalletData {
   quota: number
   credit_limit?: number
   credit_used?: number
-  wallet_reserved?: number
   credit_settled?: number
   /** Total used quota */
   used_quota: number

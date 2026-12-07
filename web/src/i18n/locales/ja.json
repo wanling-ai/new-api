@@ -7732,7 +7732,6 @@
     "Waiting for two comparable samples. Counter resets restart the sampling window.": "比較可能な2回のサンプルを待っています。カウンターのリセット後は集計をやり直します。",
     "Waiting for you to confirm...": "確認を待っています...",
     "Waiting requests": "待機中のリクエスト",
-    "Wallet updates are pending. Retry after they have been posted": "ウォレットの更新処理中です。反映後に再試行してください",
     "Wallet": "ウォレット",
     "Wallet and unused credit": "ウォレット残高と利用可能な与信",
     "Wallet balance": "ウォレット残高",

@@ -714,7 +714,7 @@ func executeTaskSubmissionWith(
 
 		stage = "submit"
 		result, taskErr = submit(c, relayInfo)
-		if relayInfo.CreditWallet && result != nil && taskErr == nil && c.Writer.Written() {
+		if relayInfo.BillingSource == service.BillingSourceWallet && result != nil && taskErr == nil && c.Writer.Written() {
 			// Delivery has already occurred. Finish recording the charge even if
 			// the client disconnects before the task row can be written.
 			var cancel context.CancelFunc
@@ -853,8 +853,8 @@ func executeTaskSubmissionWith(
 	}
 	diagnostics.insertStart(task)
 	var insertErr error
-	if session, ok := relayInfo.Billing.(*service.BillingSession); ok && relayInfo.CreditWallet && relayInfo.BillingSource == service.BillingSourceWallet {
-		insertErr = session.InsertCreditTask(persistCtx, task, insertOmits...)
+	if session, ok := relayInfo.Billing.(*service.BillingSession); ok && relayInfo.BillingSource == service.BillingSourceWallet {
+		insertErr = session.InsertWalletTask(persistCtx, task, insertOmits...)
 	} else {
 		insertErr = task.InsertWithContext(persistCtx, insertOmits...)
 	}

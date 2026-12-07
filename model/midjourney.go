@@ -181,11 +181,11 @@ func (midjourney *Midjourney) Update() error {
 	return err
 }
 
-// InsertWithWalletCredit publishes an accepted job with exactly the funding
+// InsertWithWalletCharge publishes an accepted job with exactly the funding
 // and token debits its failure path is allowed to refund.
-func (t *Midjourney) InsertWithWalletCredit(tokenID int, tokenKey string) error {
+func (t *Midjourney) InsertWithWalletCharge(tokenID int, tokenKey string) error {
 	err := DB.Transaction(func(tx *gorm.DB) error {
-		credit, err := chargeLegacyWalletTx(tx, t.UserId, t.Quota, false)
+		credit, err := settleWalletQuotaTx(tx, t.UserId, 0, t.Quota, true)
 		if err != nil {
 			return err
 		}
@@ -201,9 +201,7 @@ func (t *Midjourney) InsertWithWalletCredit(tokenID int, tokenKey string) error 
 		t.Id, t.CreditConsumed, t.TokenId = 0, 0, 0
 		return err
 	}
-	if err := invalidateUserCache(t.UserId); err != nil {
-		common.SysError(err.Error())
-	}
+	syncWalletQuotaCache(t.UserId, t.CreditConsumed-t.Quota, "Midjourney charge")
 	if common.RedisEnabled && tokenID > 0 {
 		if _, err := cacheApplyTokenQuotaDelta(tokenID, tokenKey, -int64(t.Quota)); err != nil {
 			common.SysError(err.Error())
@@ -222,12 +220,6 @@ func (t *Midjourney) RefundWalletQuota() (bool, int, error) {
 		t.CreditConsumed -= reduced
 	}
 	return won, reduced, err
-}
-
-func (midjourney *Midjourney) UpdateBillingState() error {
-	return DB.Model(midjourney).
-		Select("quota", "token_id", "billing_channel_id", "credit_consumed").
-		Updates(midjourney).Error
 }
 
 func (midjourney *Midjourney) GetBillingChannelId() int {

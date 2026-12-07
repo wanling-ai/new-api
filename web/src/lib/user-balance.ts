@@ -19,14 +19,10 @@ For commercial licensing, please contact support@quantumnous.com
 import type { AuthUser } from '@/stores/auth-store'
 
 export function availableUserBalance(
-  user?: Pick<
-    AuthUser,
-    'quota' | 'credit_limit' | 'credit_used' | 'wallet_reserved'
-  > | null
+  user?: Pick<AuthUser, 'quota' | 'credit_limit' | 'credit_used'> | null
 ): number {
   return (
     (user?.quota ?? 0) +
-    Math.max(0, (user?.credit_limit ?? 0) - (user?.credit_used ?? 0)) -
-    (user?.wallet_reserved ?? 0)
+    Math.max(0, (user?.credit_limit ?? 0) - (user?.credit_used ?? 0))
   )
 }

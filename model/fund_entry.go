@@ -71,7 +71,7 @@ func RecordAdminCashPrepay(entry FundEntry, operatorRole int) (int64, error) {
 		}
 		return 0, err
 	}
-	syncCreditUserQuotaCache(entry.UserId, int(entry.QuotaDelta-repaid), "offline payment")
+	syncWalletQuotaCache(entry.UserId, int(entry.QuotaDelta-repaid), "offline payment")
 	return repaid, nil
 }
 

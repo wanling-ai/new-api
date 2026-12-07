@@ -45,7 +45,6 @@ export const userSchema = z.object({
   quota: z.number(),
   credit_limit: z.number().optional(),
   credit_used: z.number().optional(),
-  wallet_reserved: z.number().optional(),
   credit_settled: z.number().optional(),
   used_quota: z.number(),
   request_count: z.number(),

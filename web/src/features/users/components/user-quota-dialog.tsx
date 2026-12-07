@@ -42,10 +42,7 @@ interface UserQuotaDialogProps {
   onOpenChange: (open: boolean) => void
   userId: number
   currentQuota: number
-  creditUser?: Pick<
-    User,
-    'credit_limit' | 'credit_used' | 'quota' | 'wallet_reserved'
-  >
+  creditUser?: Pick<User, 'credit_limit' | 'credit_used' | 'quota'>
   onSuccess: () => void
 }
 
@@ -73,9 +70,8 @@ export function UserQuotaDialog(props: UserQuotaDialogProps) {
   const amountValue = Number(displayAmount)
   const quotaValue = parseQuotaFromDollars(Math.abs(amountValue))
   const credit = props.creditUser
-  const reserved = credit?.wallet_reserved ?? 0
   const minimumLimit =
-    (credit?.credit_used ?? 0) + Math.max(0, reserved - (credit?.quota ?? 0))
+    (credit?.credit_used ?? 0) + Math.max(0, -(credit?.quota ?? 0))
   const creditLimit = parseQuotaFromDollars(amountValue)
   const invalidLimit =
     displayAmount === '' ||
@@ -83,7 +79,6 @@ export function UserQuotaDialog(props: UserQuotaDialogProps) {
     amountValue < 0 ||
     !Number.isSafeInteger(creditLimit) ||
     (amountValue > 0 && creditLimit === 0) ||
-    (creditLimit === 0 && reserved > 0) ||
     (tokensOnly && !Number.isInteger(amountValue)) ||
     creditLimit < minimumLimit
   const cannotGrantCredit = !credit || invalidLimit || !reference.trim()

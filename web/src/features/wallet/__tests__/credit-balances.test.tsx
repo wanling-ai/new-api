@@ -106,7 +106,7 @@ it('keeps current balance as the primary amount for a prepaid user', () => {
   expect(screen.queryByText('Credit limit')).not.toBeInTheDocument()
 })
 
-it('subtracts reservations from spendable funds while keeping cash and debt separate', () => {
+it('includes the current wallet overdraft in the available balance', () => {
   render(
     <I18nextProvider i18n={i18n}>
       <WalletStatsCard
@@ -114,17 +114,17 @@ it('subtracts reservations from spendable funds while keeping cash and debt sepa
           ...prepaid,
           credit_limit: 1000000,
           credit_used: 250000,
-          wallet_reserved: 300000,
+          quota: -300000,
         }}
       />
     </I18nextProvider>
   )
   expect(
     screen.getByText('Available Balance').parentElement?.parentElement
-  ).toHaveTextContent(formatQuota(950000))
+  ).toHaveTextContent(formatQuota(450000))
   expect(
     screen.getByText('Wallet balance').nextElementSibling
-  ).toHaveTextContent(formatQuota(500000))
+  ).toHaveTextContent(formatQuota(-300000))
   expect(
     screen.getByText('Outstanding credit').nextElementSibling
   ).toHaveTextContent(formatQuota(250000))

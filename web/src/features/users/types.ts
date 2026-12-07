@@ -145,6 +145,15 @@ export type QuotaAdjustMode = 'add' | 'subtract' | 'override'
 export type ManageUserQuotaPayload =
   | { id: number; action: 'add_quota'; mode: QuotaAdjustMode; value: number }
   | { id: number; action: 'credit_grant'; credit_limit: number; ref: string }
+  | {
+      id: number
+      action: 'fund_op'
+      op: 'prepay'
+      value: number
+      cash_fen: number
+      ref: string
+      remark: string
+    }
 
 // ============================================================================
 // Dialog Types

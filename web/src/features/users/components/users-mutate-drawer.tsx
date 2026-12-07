@@ -173,6 +173,24 @@ export function UsersMutateDrawer({
     }
   }, [open, isUpdate, currentRow, form, t])
 
+  const quotaUserId = open && quotaDialogOpen ? currentRow?.id : undefined
+  useEffect(() => {
+    if (!quotaUserId) return
+    let active = true
+    getUser(quotaUserId)
+      .then((result) => {
+        if (!active) return
+        const { data } = requireServerSuccess(result)
+        if (data) setLoadedUser(data)
+      })
+      .catch((error) => {
+        if (active) handleServerError(error, t('Failed to load'))
+      })
+    return () => {
+      active = false
+    }
+  }, [quotaUserId, t])
+
   const { meta: currencyMeta } = getCurrencyDisplay()
   const currencyLabel = getCurrencyLabel()
   const tokensOnly = currencyMeta.kind === 'tokens'
@@ -632,7 +650,11 @@ export function UsersMutateDrawer({
           onOpenChange={setQuotaDialogOpen}
           userId={currentRow.id}
           creditUser={canManageCredit ? loadedUser : undefined}
-          currentQuota={parseQuotaFromDollars(currentQuotaRaw || 0)}
+          currentQuota={
+            loadedUser?.id === currentRow.id
+              ? loadedUser.quota
+              : parseQuotaFromDollars(currentQuotaRaw || 0)
+          }
           onSuccess={refreshUserData}
         />
       )}

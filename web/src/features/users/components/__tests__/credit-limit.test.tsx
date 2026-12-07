@@ -24,6 +24,7 @@ import { expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
 import { quotaUnitsToDollars } from '@/lib/format'
+import { useSystemConfigStore } from '@/stores/system-config-store'
 
 import { UserQuotaDialog } from '../user-quota-dialog'
 
@@ -72,4 +73,150 @@ it('sets the absolute credit limit when the agreement is present and the limit c
     credit_limit: 1500000,
     ref: 'CR-12',
   })
+})
+
+it('posts an offline cash receipt with a separate wallet credit amount', async () => {
+  const post = vi
+    .spyOn(api, 'post')
+    .mockResolvedValue({ data: { success: true } })
+  const events = userEvent.setup()
+  render(
+    <I18nextProvider i18n={i18n}>
+      <UserQuotaDialog
+        open
+        userId={31}
+        currentQuota={0}
+        creditUser={{ credit_limit: 5000000, credit_used: 1000000, quota: 0 }}
+        onOpenChange={vi.fn()}
+        onSuccess={vi.fn()}
+      />
+    </I18nextProvider>
+  )
+  await events.click(screen.getByRole('button', { name: 'Offline payment' }))
+  const submit = screen.getByRole('button', { name: 'Confirm' })
+  expect(submit).toBeDisabled()
+  await events.type(
+    screen.getByRole('spinbutton', { name: /Amount received/ }),
+    '5.05'
+  )
+  await events.type(
+    screen.getByRole('textbox', { name: 'Payment reference' }),
+    ' PAY-123 '
+  )
+  expect(submit).toBeDisabled()
+  await events.type(
+    screen.getByRole('spinbutton', { name: /Quota to credit/ }),
+    String(quotaUnitsToDollars(5000000))
+  )
+  await events.click(submit)
+  expect(post).toHaveBeenCalledWith('/api/user/manage', {
+    id: 31,
+    action: 'fund_op',
+    op: 'prepay',
+    value: 5000000,
+    cash_fen: 505,
+    ref: 'PAY-123',
+    remark: '',
+  })
+})
+
+it('keeps a cleared CNY credit amount empty until the operator replaces it', async () => {
+  const { config, setConfig } = useSystemConfigStore.getState()
+  setConfig({
+    currency: {
+      ...config.currency,
+      quotaDisplayType: 'CNY',
+      quotaPerUnit: 500000,
+      usdExchangeRate: 7,
+    },
+  })
+  try {
+    const post = vi
+      .spyOn(api, 'post')
+      .mockResolvedValue({ data: { success: true } })
+    const events = userEvent.setup()
+    render(
+      <I18nextProvider i18n={i18n}>
+        <UserQuotaDialog
+          open
+          userId={31}
+          currentQuota={0}
+          onOpenChange={vi.fn()}
+          onSuccess={vi.fn()}
+        />
+      </I18nextProvider>
+    )
+    await events.click(screen.getByRole('button', { name: 'Offline payment' }))
+    const amount = screen.getByRole('spinbutton', { name: /Quota to credit/ })
+    await events.type(
+      screen.getByRole('spinbutton', { name: /Amount received/ }),
+      '70'
+    )
+    await events.type(
+      screen.getByRole('textbox', { name: 'Payment reference' }),
+      'PAY-CNY'
+    )
+    expect(amount).toHaveValue(70)
+    const submit = screen.getByRole('button', { name: 'Confirm' })
+    expect(submit).toBeEnabled()
+    await events.clear(amount)
+    expect(amount).toHaveValue(null)
+    expect(submit).toBeDisabled()
+    await events.type(amount, '10')
+    expect(amount).toHaveValue(10)
+    await events.click(submit)
+    expect(post).toHaveBeenCalledWith(
+      '/api/user/manage',
+      expect.objectContaining({
+        action: 'fund_op',
+        op: 'prepay',
+        value: 714286,
+        cash_fen: 7000,
+        ref: 'PAY-CNY',
+      })
+    )
+  } finally {
+    setConfig({ currency: config.currency })
+  }
+})
+
+it('requires an explicit quota amount for custom currencies named CNY', async () => {
+  const { config, setConfig } = useSystemConfigStore.getState()
+  setConfig({
+    currency: {
+      ...config.currency,
+      quotaDisplayType: 'CUSTOM',
+      customCurrencySymbol: 'CNY',
+      customCurrencyExchangeRate: 2,
+    },
+  })
+  try {
+    const events = userEvent.setup()
+    render(
+      <I18nextProvider i18n={i18n}>
+        <UserQuotaDialog
+          open
+          userId={31}
+          currentQuota={0}
+          onOpenChange={vi.fn()}
+          onSuccess={vi.fn()}
+        />
+      </I18nextProvider>
+    )
+    await events.click(screen.getByRole('button', { name: 'Offline payment' }))
+    await events.type(
+      screen.getByRole('spinbutton', { name: /Amount received/ }),
+      '70'
+    )
+    await events.type(
+      screen.getByRole('textbox', { name: 'Payment reference' }),
+      'PAY-CUSTOM'
+    )
+    expect(
+      screen.getByRole('spinbutton', { name: /Quota to credit/ })
+    ).toHaveValue(null)
+    expect(screen.getByRole('button', { name: 'Confirm' })).toBeDisabled()
+  } finally {
+    setConfig({ currency: config.currency })
+  }
 })

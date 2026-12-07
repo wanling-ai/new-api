@@ -2091,7 +2091,7 @@
     },
     "/api/user/manage": {
       "post": {
-        "summary": "管理用户状态或授信额度",
+        "summary": "管理用户状态、授信额度或线下入账",
         "deprecated": false,
         "description": "👨‍💼 需要管理员权限（Admin）",
         "tags": [
@@ -2115,7 +2115,8 @@
                       "delete",
                       "promote",
                       "demote",
-                      "credit_grant"
+                      "credit_grant",
+                      "fund_op"
                     ]
                   },
                   "credit_limit": {
@@ -2128,7 +2129,28 @@
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 255,
-                    "description": "credit_grant 必填，授信协议编号。"
+                    "description": "credit_grant 为授信协议编号。fund_op/prepay 为每笔线下付款的唯一凭证号。"
+                  },
+                  "op": {
+                    "type": "string",
+                    "enum": ["prepay"],
+                    "description": "fund_op 的线下入账操作。"
+                  },
+                  "value": {
+                    "type": "integer",
+                    "format": "int64",
+                    "description": "fund_op/prepay 的到账额度，以 quota 为单位。"
+                  },
+                  "cash_fen": {
+                    "type": "integer",
+                    "format": "int64",
+                    "minimum": 1,
+                    "description": "fund_op/prepay 的实收金额，以人民币分为单位。"
+                  },
+                  "remark": {
+                    "type": "string",
+                    "maxLength": 255,
+                    "description": "线下入账备注。"
                   }
                 }
               }

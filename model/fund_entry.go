@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
@@ -37,8 +38,42 @@ const (
 	FundKindPrepay      = "prepay"
 	FundKindARSettle    = "ar_settle"
 	FundSourceOnlinePay = "online_pay"
+	FundSourceAdminCash = "admin_cash"
 	FundRefTopUp        = "topup"
+	FundRefAdminOp      = "admin_op"
 )
+
+var ErrPaymentReferenceRecorded = errors.New("payment reference already recorded")
+
+// RecordAdminCashPrepay ports the fork's administrator prepay operation.
+// The payment reference identifies one receipt across all customer accounts.
+func RecordAdminCashPrepay(entry FundEntry, operatorRole int) (int64, error) {
+	digest := sha256.Sum256([]byte(strings.ToUpper(entry.RefId)))
+	entry.RefId = fmt.Sprintf("%x", digest[:30])
+	entry.RefType = FundRefAdminOp
+	entry.Source = FundSourceAdminCash
+
+	var repaid int64
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		var err error
+		repaid, err = applyCashInflowTx(tx, entry, nil, &operatorRole)
+		return err
+	})
+	if err != nil {
+		if errors.Is(err, ErrUserQuotaPermission) {
+			return 0, err
+		}
+		// The unique index is the final guard when operators submit the same
+		// receipt concurrently, including for different customer accounts.
+		var existing FundEntry
+		if DB.Select("id").Where("ref_type = ? AND ref_id = ?", entry.RefType, entry.RefId).Take(&existing).Error == nil {
+			return 0, ErrPaymentReferenceRecorded
+		}
+		return 0, err
+	}
+	syncCreditUserQuotaCache(entry.UserId, int(entry.QuotaDelta-repaid), "offline payment")
+	return repaid, nil
+}
 
 // TopUp.TradeNo can hold 255 characters. The upstream ledger key allows 64,
 // including the suffix of a repayment entry.
@@ -54,6 +89,10 @@ func fundEntryRef(ref, suffix string) string {
 // wallet. The caller locks the pending order and commits its status, both fund
 // entries and the user balances in the same transaction.
 func ApplyCashInflowTx(tx *gorm.DB, entry FundEntry, userUpdates map[string]any) (int64, error) {
+	return applyCashInflowTx(tx, entry, userUpdates, nil)
+}
+
+func applyCashInflowTx(tx *gorm.DB, entry FundEntry, userUpdates map[string]any, operatorRole *int) (int64, error) {
 	if entry.QuotaDelta <= 0 || entry.QuotaDelta > common.MaxWalletQuota || entry.CashFen < 0 {
 		return 0, ErrInvalidTopUpQuota
 	}
@@ -65,8 +104,11 @@ func ApplyCashInflowTx(tx *gorm.DB, entry FundEntry, userUpdates map[string]any)
 		return 0, err
 	}
 	var user User
-	if err := lockForUpdate(lockedUser).Select("quota", "credit_used", "credit_settled").Take(&user).Error; err != nil {
+	if err := lockForUpdate(lockedUser).Select("quota", "credit_used", "credit_settled", "role").Take(&user).Error; err != nil {
 		return 0, err
+	}
+	if operatorRole != nil && *operatorRole != common.RoleRootUser && *operatorRole <= user.Role {
+		return 0, ErrUserQuotaPermission
 	}
 	settled := min(entry.QuotaDelta, int64(max(user.CreditUsed, 0)))
 	settledFen := decimal.NewFromInt(entry.CashFen).Mul(decimal.NewFromInt(settled)).

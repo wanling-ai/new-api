@@ -191,6 +191,27 @@ it('saves a profile edit while the user has a wallet overdraft', async () => {
   expect(get).not.toHaveBeenCalledWith('/api/verify/methods', expect.anything())
 })
 
+it('refreshes outstanding credit when opening the payment dialog without resetting edits', async () => {
+  const get = renderPermissions(100)
+  const displayName = await screen.findByDisplayValue('Managed admin')
+  await userEvent.clear(displayName)
+  await userEvent.type(displayName, 'Unsaved name')
+  get.mockImplementationOnce(async () => ({
+    data: {
+      success: true,
+      data: { ...target, credit_limit: 1000000, credit_used: 500000 },
+    },
+  }))
+
+  await userEvent.click(screen.getByRole('button', { name: 'Adjust Quota' }))
+  await userEvent.click(screen.getByRole('button', { name: 'Offline payment' }))
+
+  expect(
+    await screen.findByText(/This payment goes toward outstanding credit first/)
+  ).toBeVisible()
+  expect(displayName).toHaveValue('Unsaved name')
+})
+
 it('admin cannot edit the audit permission even when the catalog is available', async () => {
   renderPermissions(10)
   await screen.findByDisplayValue('Managed admin')

@@ -1095,6 +1095,9 @@ type ManageRequest struct {
 	Mode        string `json:"mode"`
 	CreditLimit *int   `json:"credit_limit"`
 	Ref         string `json:"ref"`
+	Op          string `json:"op"`
+	CashFen     int64  `json:"cash_fen"`
+	Remark      string `json:"remark"`
 }
 
 // ManageUser Only admin user can do this
@@ -1113,9 +1116,7 @@ func ManageUser(c *gin.Context) {
 	user := model.User{
 		Id: req.Id,
 	}
-	// Fill attributes
-	model.DB.Unscoped().Where(&user).First(&user)
-	if user.Id == 0 {
+	if req.Id <= 0 || model.DB.Unscoped().Where(&user).First(&user).Error != nil {
 		common.ApiErrorT(c, "User does not exist")
 		return
 	}
@@ -1125,9 +1126,12 @@ func ManageUser(c *gin.Context) {
 		return
 	}
 	switch req.Action {
+	case "fund_op":
+		handleFundOperation(c, &user, req)
+		return
 	case "credit_grant":
 		ref := strings.TrimSpace(req.Ref)
-		if req.Id <= 0 || req.CreditLimit == nil || *req.CreditLimit < 0 || *req.CreditLimit > common.MaxWalletQuota || ref == "" || utf8.RuneCountInString(ref) > 255 {
+		if req.CreditLimit == nil || *req.CreditLimit < 0 || *req.CreditLimit > common.MaxWalletQuota || ref == "" || utf8.RuneCountInString(ref) > 255 {
 			common.ApiErrorT(c, "Invalid parameters")
 			return
 		}

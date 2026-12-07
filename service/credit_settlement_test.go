@@ -10,9 +10,55 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
+
+func TestWalletPrechargeRejectsSecondRequestAboveTrustThreshold(t *testing.T) {
+	settings := operation_setting.GetQuotaSetting()
+	previous := settings.TrustQuotaUSD
+	settings.TrustQuotaUSD = 10 / common.QuotaPerUnit
+	t.Cleanup(func() { settings.TrustQuotaUSD = previous })
+
+	for _, tc := range []struct {
+		name         string
+		cash, credit int
+		unlimited    bool
+	}{
+		{name: "prepaid wallet", cash: 100},
+		{name: "credit wallet with unlimited token", cash: 60, credit: 40, unlimited: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			truncate(t)
+			const userID, tokenID = 9545, 9545
+			const estimate = 60
+			seedUser(t, userID, tc.cash)
+			seedToken(t, tokenID, userID, "trust-quota-regression", 1000)
+			require.NoError(t, model.SetUserCreditLimit(userID, tc.credit))
+
+			start := func() (*BillingSession, *types.NewAPIError) {
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
+				c.Set("token_quota", 1000)
+				info := &relaycommon.RelayInfo{UserId: userID, TokenId: tokenID, TokenKey: "trust-quota-regression", TokenUnlimited: tc.unlimited}
+				info.UserSetting.BillingPreference = "wallet_only"
+				return NewBillingSession(c, info, estimate)
+			}
+			first, firstErr := start()
+			require.Nil(t, firstErr)
+			_, secondErr := start()
+			require.NotNil(t, secondErr, "the first wallet debit must count before the first request settles")
+			require.Equal(t, types.ErrorCodeInsufficientUserQuota, secondErr.GetErrorCode())
+			require.Equal(t, estimate, first.GetPreConsumedQuota())
+			require.Equal(t, tc.cash-estimate, getUserQuota(t, userID))
+			require.Equal(t, 1000-estimate, getTokenRemainQuota(t, tokenID))
+			require.NoError(t, first.Settle(estimate))
+			require.Equal(t, 1000-estimate, getTokenRemainQuota(t, tokenID))
+		})
+	}
+}
 
 func creditSession(t *testing.T, userID, amount int) (*gin.Context, *BillingSession) {
 	t.Helper()

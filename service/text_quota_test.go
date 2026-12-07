@@ -181,7 +181,7 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 			require.NoError(t, err)
 			snapshot := &billingexpr.BillingSnapshot{BillingMode: "tiered_expr", ExprString: tc.expression, ExprHash: billingexpr.ExprHashString(tc.expression), QuotaPerUnit: common.QuotaPerUnit, GroupRatio: group, EstimatedTier: trace.MatchedTier, EstimatedBillingUnit: trace.BillingUnit, EstimatedFixedPrice: trace.FixedPrice, EstimatedQuotaAfterGroup: reservation}
 			snapshot.EstimatedImageCount = trace.ImageCount
-			info := &relaycommon.RelayInfo{UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, ChannelMeta: &relaycommon.ChannelMeta{ChannelId: channel.Id}, OriginModelName: "fixed-test", UsingGroup: "default", UserGroup: "default", UserSetting: dto.UserSetting{BillingPreference: "wallet_only"}, ForcePreConsume: true, StartTime: time.Now(), IsStream: tc.stream, RelayFormat: types.RelayFormatOpenAI, PriceData: hosttypes.PriceData{GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: group}}, TieredBillingSnapshot: snapshot, BillingRequestInput: request}
+			info := &relaycommon.RelayInfo{UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, ChannelMeta: &relaycommon.ChannelMeta{ChannelId: channel.Id}, OriginModelName: "fixed-test", UsingGroup: "default", UserGroup: "default", UserSetting: dto.UserSetting{BillingPreference: "wallet_only"}, StartTime: time.Now(), IsStream: tc.stream, RelayFormat: types.RelayFormatOpenAI, PriceData: hosttypes.PriceData{GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: group}}, TieredBillingSnapshot: snapshot, BillingRequestInput: request}
 			info.SetEstimatePromptTokens(tc.estimate)
 			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 			ctx.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
@@ -1457,6 +1457,55 @@ func TestCalculateTextQuotaSummaryZeroTokensStillBillsToolSurcharge(t *testing.T
 	assert.Equal(t, expected, summary.Quota)
 }
 
+func TestDeliveredToolSurchargeDebitsWalletWithoutPrecharge(t *testing.T) {
+	const tool = "wallet-tool-surcharge-regression"
+	operation_setting.SetToolPriceForTest(tool, 10)
+	previousUnit := common.QuotaPerUnit
+	common.QuotaPerUnit = 500000
+	t.Cleanup(func() {
+		operation_setting.DeleteToolPriceForTest(tool)
+		common.QuotaPerUnit = previousUnit
+	})
+	for _, tc := range []struct {
+		name                     string
+		limit, cash, outstanding int
+	}{
+		{name: "prepaid wallet", cash: -4000},
+		{name: "credit wallet", limit: 2500, cash: -1500, outstanding: 2500},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			truncate(t)
+			const id = 9546
+			seedUser(t, id, 1000)
+			seedToken(t, id, id, "wallet-tool-regression", 10000)
+			seedChannel(t, id)
+			require.NoError(t, model.SetUserCreditLimit(id, tc.limit))
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest("POST", "/v1/responses", nil)
+			info := &relaycommon.RelayInfo{
+				UserId: id, TokenId: id, TokenKey: "wallet-tool-regression", StartTime: time.Now(), OriginModelName: "free-base-with-tool",
+				ChannelMeta: &relaycommon.ChannelMeta{ChannelId: id, UpstreamModelName: "free-base-with-tool"},
+				PriceData:   hosttypes.PriceData{FreeModel: true, UsePrice: true, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}},
+				ResponsesUsageInfo: &relaycommon.ResponsesUsageInfo{BuiltInTools: map[string]*relaycommon.BuildInToolInfo{
+					tool: {CallCount: 1},
+				}},
+			}
+			PostTextConsumeQuota(ctx, info, &dto.Usage{PromptTokens: 1, TotalTokens: 1}, nil)
+
+			balance, err := model.GetUserCreditBalance(id)
+			require.NoError(t, err)
+			var log model.Log
+			require.NoError(t, model.LOG_DB.Where("user_id = ? AND type = ?", id, model.LogTypeConsume).Last(&log).Error)
+			require.Equal(t, 5000, log.Quota)
+			require.Equal(t, tc.cash, balance.Quota)
+			require.Equal(t, tc.outstanding, balance.CreditUsed)
+			require.Equal(t, tc.outstanding, log.CreditConsumed)
+			require.Equal(t, 5000, balance.UsedQuota)
+			require.Equal(t, 5000, getTokenRemainQuota(t, id))
+		})
+	}
+}
+
 func TestClaudeCacheOnlyUsageRemainsBillable(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, tc := range []struct {
@@ -1771,7 +1820,6 @@ func settleCostCase(t *testing.T, tc costSettlementCase, groupRatio float64, pre
 		info.ResponsesUsageInfo = &relaycommon.ResponsesUsageInfo{BuiltInTools: map[string]*relaycommon.BuildInToolInfo{"cost_test_tool": {CallCount: 2}}}
 	}
 	if preference != "wallet_only" {
-		info.ForcePreConsume = true
 		info.RequestId = common.GetRandomString(12)
 		apiErr := PreConsumeBilling(ctx, 10, info)
 		require.Nil(t, apiErr, "%v", apiErr)
@@ -1929,7 +1977,7 @@ func openCreditTestSession(t *testing.T, reserve int) (*gin.Context, *relaycommo
 	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 	ctx.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
 	info := &relaycommon.RelayInfo{
-		UserId: id, TokenId: id, TokenKey: "credit-billing-key", ForcePreConsume: true,
+		UserId: id, TokenId: id, TokenKey: "credit-billing-key",
 		UsingGroup: "default", StartTime: time.Now(), OriginModelName: "credit-billing-test",
 		ChannelMeta: &relaycommon.ChannelMeta{ChannelId: id, UpstreamModelName: "credit-billing-test"},
 		PriceData:   hosttypes.PriceData{ModelRatio: 1, CompletionRatio: 1, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}},

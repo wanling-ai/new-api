@@ -417,11 +417,9 @@ func PreConsumeTokenQuota(relayInfo *relaycommon.RelayInfo, quota int) error {
 	return nil
 }
 
+// PostConsumeQuota posts charges or adjustments after delivery. The earlier
+// authorization limit does not erase a charge already incurred.
 func PostConsumeQuota(relayInfo *relaycommon.RelayInfo, quota int, preConsumedQuota int, sendEmail bool) error {
-	return postConsumeQuota(relayInfo, quota, preConsumedQuota, sendEmail, model.ChargeLegacyWallet)
-}
-
-func postConsumeQuota(relayInfo *relaycommon.RelayInfo, quota int, preConsumedQuota int, sendEmail bool, chargeWallet func(int, int) (int, error)) error {
 	var err error
 
 	// 1) Consume from wallet quota OR subscription item
@@ -440,7 +438,7 @@ func postConsumeQuota(relayInfo *relaycommon.RelayInfo, quota int, preConsumedQu
 		// Wallet
 		if quota > 0 {
 			var credit int
-			credit, err = chargeWallet(relayInfo.UserId, quota)
+			credit, err = model.ChargeLegacyWalletForced(relayInfo.UserId, quota)
 			relayInfo.CreditConsumed += credit
 		} else {
 			err = model.IncreaseUserQuota(relayInfo.UserId, -quota, false)

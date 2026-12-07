@@ -758,8 +758,8 @@ func TestEnterpriseCreditGrantPurchaseAndFailedTask(t *testing.T) {
 	bill := func(ref string, quota int, key *model.Token) (*relaycommon.RelayInfo, error) {
 		info := &relaycommon.RelayInfo{UserId: customer.Id, TokenId: key.Id, TokenKey: key.Key, RequestId: ref,
 			UserSetting:   dto.UserSetting{BillingPreference: "wallet_only", QuotaWarningEnabled: common.GetPointer(false)},
-			TaskRelayInfo: &relaycommon.TaskRelayInfo{}, ForcePreConsume: true,
-			PriceData: types.PriceData{UsePrice: true, Quota: quota}}
+			TaskRelayInfo: &relaycommon.TaskRelayInfo{},
+			PriceData:     types.PriceData{UsePrice: true, Quota: quota}}
 		if err := service.PreConsumeBilling(ctx, quota, info); err != nil {
 			return nil, err
 		}

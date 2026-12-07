@@ -717,7 +717,6 @@ func TestCreditStreamDisconnectAfterAcceptancePersistsTaskAndCharge(t *testing.T
 	info.IsPlayground = true
 	info.RequestId = "delivered-credit-stream"
 	info.UserSetting.QuotaWarningEnabled = common.GetPointer(false)
-	info.ForcePreConsume = true
 	info.UserSetting.BillingPreference = "wallet_only"
 	info.PriceData = types.PriceData{UsePrice: true, Quota: 80}
 	outcome, apiErr := executeTaskSubmissionWith(c, info, func(c *gin.Context, info *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {

@@ -2,6 +2,7 @@ package relay
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -118,6 +119,7 @@ func RelayMidjourneyNotify(c *gin.Context) *dto.MidjourneyResponse {
 			Result:      "",
 		}
 	}
+	previousStatus := midjourneyTask.Status
 	midjourneyTask.Progress = midjRequest.Progress
 	midjourneyTask.PromptEn = midjRequest.PromptEn
 	midjourneyTask.State = midjRequest.State
@@ -130,7 +132,7 @@ func RelayMidjourneyNotify(c *gin.Context) *dto.MidjourneyResponse {
 	midjourneyTask.VideoUrls = string(videoUrlsStr)
 	midjourneyTask.Status = midjRequest.Status
 	midjourneyTask.FailReason = midjRequest.FailReason
-	err = midjourneyTask.Update()
+	_, err = midjourneyTask.UpdateWithStatus(previousStatus)
 	if err != nil {
 		return &dto.MidjourneyResponse{
 			Code:        4,
@@ -212,7 +214,7 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 		}
 	}
 
-	userQuota, err := model.GetUserQuota(info.UserId, false)
+	wallet, err := model.GetUserCreditBalance(info.UserId)
 	if err != nil {
 		return &dto.MidjourneyResponse{
 			Code:        4,
@@ -220,7 +222,7 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 		}
 	}
 
-	if userQuota-priceData.Quota < 0 {
+	if wallet.AvailableWalletQuota() < priceData.Quota {
 		return &dto.MidjourneyResponse{
 			Code:        4,
 			Description: "quota_not_enough",
@@ -263,12 +265,14 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 	if billingErr != nil {
 		common.SysLog(common.LogText("error consuming Midjourney quota: %s", billingErr.Error()))
 	}
-	err = midjourneyTask.Insert()
-	if err != nil {
-		return service.MidjourneyErrorWrapper(constant.MjRequestError, "insert_midjourney_task_failed")
-	}
-	billingApplied, billingErr := service.SettleMidjourneyTaskBilling(info, midjourneyTask, billingPrepared)
+	billingApplied, billingErr := service.InsertAndBillMidjourneyTask(info, midjourneyTask, billingPrepared)
 	if billingErr != nil {
+		if errors.Is(billingErr, model.ErrLegacyQuotaInsufficient) {
+			return &dto.MidjourneyResponse{Code: 4, Description: "quota_not_enough"}
+		}
+		if midjourneyTask.Id == 0 {
+			return service.MidjourneyErrorWrapper(constant.MjRequestError, "insert_midjourney_task_failed")
+		}
 		common.SysLog(common.LogText("error settling Midjourney quota: %s", billingErr.Error()))
 	}
 	if accepted {
@@ -285,15 +289,16 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 		other := service.GenerateMjOtherInfo(info, priceData)
 		service.AppendRelayLogAdminInfo(c, info, other)
 		model.RecordConsumeLog(c, info.UserId, model.RecordConsumeLogParams{
-			ChannelId:     billingChannelId,
-			ModelName:     modelName,
-			TokenName:     tokenName,
-			Quota:         midjourneyTask.Quota,
-			Content:       logContent,
-			TokenId:       midjourneyTask.TokenId,
-			StandardQuota: priceData.StandardQuota,
-			Group:         info.UsingGroup,
-			Other:         other,
+			ChannelId:      billingChannelId,
+			ModelName:      modelName,
+			TokenName:      tokenName,
+			Quota:          midjourneyTask.Quota,
+			CreditConsumed: midjourneyTask.CreditConsumed,
+			Content:        logContent,
+			TokenId:        midjourneyTask.TokenId,
+			StandardQuota:  priceData.StandardQuota,
+			Group:          info.UsingGroup,
+			Other:          other,
 		})
 		model.UpdateUserUsedQuotaAndRequestCount(info.UserId, midjourneyTask.Quota)
 		model.UpdateChannelUsedQuota(billingChannelId, midjourneyTask.Quota)
@@ -536,7 +541,7 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 		}
 	}
 
-	userQuota, err := model.GetUserQuota(relayInfo.UserId, false)
+	wallet, err := model.GetUserCreditBalance(relayInfo.UserId)
 	if err != nil {
 		return &dto.MidjourneyResponse{
 			Code:        4,
@@ -544,7 +549,7 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 		}
 	}
 
-	if consumeQuota && userQuota-priceData.Quota < 0 {
+	if consumeQuota && wallet.AvailableWalletQuota() < priceData.Quota {
 		return &dto.MidjourneyResponse{
 			Code:        4,
 			Description: "quota_not_enough",
@@ -639,15 +644,14 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 	if billingErr != nil {
 		common.SysLog(common.LogText("error consuming Midjourney quota: %s", billingErr.Error()))
 	}
-	err = midjourneyTask.Insert()
-	if err != nil {
-		return &dto.MidjourneyResponse{
-			Code:        4,
-			Description: "insert_midjourney_task_failed",
-		}
-	}
-	billingApplied, billingErr := service.SettleMidjourneyTaskBilling(relayInfo, midjourneyTask, billingPrepared)
+	billingApplied, billingErr := service.InsertAndBillMidjourneyTask(relayInfo, midjourneyTask, billingPrepared)
 	if billingErr != nil {
+		if errors.Is(billingErr, model.ErrLegacyQuotaInsufficient) {
+			return &dto.MidjourneyResponse{Code: 4, Description: "quota_not_enough"}
+		}
+		if midjourneyTask.Id == 0 {
+			return service.MidjourneyErrorWrapper(constant.MjRequestError, "insert_midjourney_task_failed")
+		}
 		common.SysLog(common.LogText("error settling Midjourney quota: %s", billingErr.Error()))
 	}
 	if accepted {
@@ -665,15 +669,16 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 		other := service.GenerateMjOtherInfo(relayInfo, priceData)
 		service.AppendRelayLogAdminInfo(c, relayInfo, other)
 		model.RecordConsumeLog(c, relayInfo.UserId, model.RecordConsumeLogParams{
-			ChannelId:     billingChannelId,
-			ModelName:     modelName,
-			TokenName:     tokenName,
-			Quota:         midjourneyTask.Quota,
-			Content:       logContent,
-			TokenId:       midjourneyTask.TokenId,
-			StandardQuota: priceData.StandardQuota,
-			Group:         relayInfo.UsingGroup,
-			Other:         other,
+			ChannelId:      billingChannelId,
+			ModelName:      modelName,
+			TokenName:      tokenName,
+			Quota:          midjourneyTask.Quota,
+			CreditConsumed: midjourneyTask.CreditConsumed,
+			Content:        logContent,
+			TokenId:        midjourneyTask.TokenId,
+			StandardQuota:  priceData.StandardQuota,
+			Group:          relayInfo.UsingGroup,
+			Other:          other,
 		})
 		model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, midjourneyTask.Quota)
 		model.UpdateChannelUsedQuota(billingChannelId, midjourneyTask.Quota)

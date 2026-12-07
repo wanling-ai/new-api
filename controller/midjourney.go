@@ -209,11 +209,13 @@ func runMidjourneyTaskUpdateOnce(ctx context.Context, report func(processed, tot
 					shouldReturnQuota = true
 				}
 			}
-			won, err := task.UpdateWithStatus(preStatus)
+			if shouldReturnQuota {
+				service.RefundMidjourneyQuota(ctx, task, "Composition failed", preStatus)
+				continue
+			}
+			_, err := task.UpdateWithStatus(preStatus)
 			if err != nil {
 				logger.LogError(ctx, common.LogText("UpdateMidjourneyTask task error: %s", err.Error()))
-			} else if won && shouldReturnQuota {
-				service.RefundMidjourneyQuota(ctx, task, "Composition failed")
 			}
 		}
 	}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -13,6 +14,8 @@ import (
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	commonRelay "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+
+	"gorm.io/gorm"
 )
 
 type TaskStatus string
@@ -110,6 +113,7 @@ func (m Properties) Value() (driver.Value, error) {
 }
 
 type TaskPrivateData struct {
+	CreditConsumed int    `json:"credit_consumed,omitempty"`
 	Key            string `json:"key,omitempty"`
 	UpstreamTaskID string `json:"upstream_task_id,omitempty"` // 上游真实 task ID
 	ResultURL      string `json:"result_url,omitempty"`       // 任务成功后的结果 URL（视频地址等）
@@ -241,7 +245,7 @@ func (p TaskPrivateData) Value() (driver.Value, error) {
 		// The submit presenter and report still have the in-memory result.
 		p.ResultURL = ""
 	}
-	if p.Key == "" && p.UpstreamTaskID == "" && p.ResultURL == "" &&
+	if p.CreditConsumed == 0 && p.Key == "" && p.UpstreamTaskID == "" && p.ResultURL == "" &&
 		p.Execution == nil && p.BillingSource == "" && p.SubscriptionId == 0 &&
 		p.TokenId == 0 && p.NodeName == "" && p.BillingContext == nil &&
 		!p.ResponsesBackground && len(p.PluginState) == 0 && p.PollFailures == 0 &&
@@ -576,7 +580,136 @@ func (Task *Task) Update() error {
 }
 
 func (t *Task) UpdateQuota() error {
-	return DB.Model(t).Update("quota", t.Quota).Error
+	return DB.Model(t).Select("quota", "private_data").Updates(t).Error
+}
+
+// InsertWithWalletSettlement publishes the refundable charge and token debit
+// together. Polling starts as soon as a task row exists.
+func (t *Task) InsertWithWalletSettlement(ctx context.Context, prepaid, tokenReserved int, tokenKey string, omitColumns ...string) error {
+	tokenID := t.PrivateData.TokenId
+	tokenDelta := t.Quota - tokenReserved
+	err := walletTransaction(DB.WithContext(ctx), func(tx *gorm.DB) error {
+		credit, err := settleWalletQuotaTx(tx, t.UserId, prepaid, t.Quota, false)
+		if err != nil {
+			return err
+		}
+		t.PrivateData.CreditConsumed = credit
+		if tokenID > 0 && tokenDelta != 0 {
+			if err := decreaseTokenQuota(tx, tokenID, tokenDelta); err != nil {
+				return err
+			}
+		}
+		return tx.Omit(omitColumns...).Create(t).Error
+	})
+	if err != nil {
+		t.PrivateData.CreditConsumed = 0
+		return err
+	}
+	syncWalletQuotaCache(t.UserId, prepaid-t.Quota+t.PrivateData.CreditConsumed, "task settlement")
+	if common.RedisEnabled && tokenID > 0 && tokenDelta != 0 {
+		if _, err := cacheApplyTokenQuotaDelta(tokenID, tokenKey, -int64(tokenDelta)); err != nil {
+			common.SysError(err.Error())
+		}
+	}
+	return nil
+}
+
+// refundTaskWallet claims the existing task quota and reverses its charge
+// together. A stale poller has no claim and must skip its token, usage and log.
+func refundTaskWallet(row any, rowID int64, userID, quota, refund, credit int, saveCredit func(*gorm.DB, int) error) (won bool, reduced int, err error) {
+	if refund <= 0 || refund > quota {
+		return false, 0, errors.New("invalid task refund amount")
+	}
+	err = DB.Transaction(func(tx *gorm.DB) error {
+		claim := tx.Model(row).Where("id = ? AND user_id = ? AND quota = ?", rowID, userID, quota).UpdateColumn("quota", quota-refund)
+		if claim.Error != nil || claim.RowsAffected == 0 {
+			return claim.Error
+		}
+		var err error
+		reduced, err = refundWalletCreditTx(tx, userID, refund, credit)
+		if err != nil {
+			return err
+		}
+		if reduced > 0 {
+			if err := saveCredit(tx, credit-reduced); err != nil {
+				return err
+			}
+		}
+		won = true
+		return nil
+	})
+	if err != nil || !won {
+		return false, 0, err
+	}
+	syncWalletQuotaCache(userID, refund-reduced, "task refund")
+	return true, reduced, nil
+}
+
+func (t *Task) RefundWalletQuota(refund int) (bool, int, error) {
+	row := &Task{ID: t.ID}
+	won, reduced, err := refundTaskWallet(row, t.ID, t.UserId, t.Quota, refund, t.PrivateData.CreditConsumed, func(tx *gorm.DB, remaining int) error {
+		data := t.PrivateData
+		data.CreditConsumed = remaining
+		return tx.Model(row).Update("private_data", data).Error
+	})
+	if won {
+		t.Quota -= refund
+		t.PrivateData.CreditConsumed -= reduced
+	}
+	return won, reduced, err
+}
+
+// FailAndRefund commits the terminal state and the full refund together.
+// Until it commits, the ordinary poller can still find and retry the task.
+func (t *Task) FailAndRefund(ctx context.Context, from TaskStatus, subscriptionID int) (won bool, credit int, err error) {
+	next := *t
+	next.Quota = 0
+	next.PrivateData.CreditConsumed = 0
+	won, credit, err = refundTerminalTask(ctx, t.UserId, t.Quota, t.PrivateData.CreditConsumed, t.PrivateData.TokenId, subscriptionID, func(tx *gorm.DB) (bool, error) {
+		return next.updateWithStatus(tx.Where("quota = ?", t.Quota), from)
+	})
+	if won {
+		*t = next
+	}
+	return won, credit, err
+}
+
+func refundTerminalTask(ctx context.Context, userID, quota, creditUsed, tokenID, subscriptionID int, transition func(*gorm.DB) (bool, error)) (won bool, credit int, err error) {
+	err = DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		updated, err := transition(tx)
+		if err != nil || !updated {
+			return err
+		}
+		if subscriptionID > 0 {
+			err = postConsumeUserSubscriptionDeltaTx(tx, subscriptionID, -int64(quota))
+		} else {
+			credit, err = refundWalletCreditTx(tx, userID, quota, creditUsed)
+		}
+		if err != nil {
+			return err
+		}
+		if tokenID > 0 {
+			if err := decreaseTokenQuota(tx, tokenID, -quota); err != nil {
+				return err
+			}
+		}
+		won = true
+		return nil
+	})
+	if err != nil || !won {
+		return false, 0, err
+	}
+	if subscriptionID == 0 {
+		syncWalletQuotaCache(userID, quota-credit, "task refund")
+	}
+	if common.RedisEnabled && tokenID > 0 {
+		if token, err := GetTokenById(tokenID); err == nil {
+			if _, err := cacheApplyTokenQuotaDelta(tokenID, token.Key, int64(quota)); err != nil {
+				common.SysLog(common.LogText("failed to increase token quota: %s", err.Error()))
+			}
+		}
+	}
+	return true, credit, nil
 }
 
 // UpdateWithStatus performs a conditional UPDATE guarded by fromStatus (CAS).
@@ -589,7 +722,11 @@ func (t *Task) UpdateQuota() error {
 // falls back to INSERT ON CONFLICT when the WHERE-guarded UPDATE matches
 // zero rows, which silently bypasses the CAS guard.
 func (t *Task) UpdateWithStatus(fromStatus TaskStatus) (bool, error) {
-	result := DB.Model(t).Where("status = ?", fromStatus).Select("*").Updates(t)
+	return t.updateWithStatus(DB, fromStatus)
+}
+
+func (t *Task) updateWithStatus(tx *gorm.DB, fromStatus TaskStatus) (bool, error) {
+	result := tx.Model(t).Where("status = ?", fromStatus).Select("*").Updates(t)
 	if result.Error != nil {
 		return false, result.Error
 	}

@@ -48,11 +48,11 @@ export function UserQuotaCell(props: UserQuotaCellProps) {
       title={`${t('Quota')} (${quotaUnit})`}
       triggerLabel={
         hasQuota
-          ? `${t('Available Balance')} ${formattedRemaining}; ${t('Used amount')} ${formattedUsed}`
+          ? `${t('Wallet balance')} ${formattedRemaining}; ${t('Used amount')} ${formattedUsed}`
           : t('No Quota')
       }
       details={[
-        { label: t('Available Balance'), value: formattedRemaining },
+        { label: t('Wallet balance'), value: formattedRemaining },
         { label: t('Total Used'), value: formattedUsed },
       ]}
     >

@@ -17,9 +17,11 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/QuantumNous/new-api/types"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/go-redis/redis/v8"
 
@@ -723,4 +725,150 @@ func TestUpdateUserSettingKeepsWhatTheRequestLeavesOut(t *testing.T) {
 			assert.Equal(t, tc.want, user.GetSetting())
 		})
 	}
+}
+
+func TestEnterpriseCreditGrantPurchaseAndFailedTask(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	// Order and token queries use the configured dialect’s identifier quoting.
+	t.Setenv("LOG_SQL_DSN", "")
+	require.NoError(t, model.InitLogDB())
+	require.NoError(t, db.AutoMigrate(&model.FundEntry{}, &model.Task{}, &model.TopUp{}, &model.Token{}, &model.Channel{}))
+	actor := createQuotaTestOperator(t, db, common.RoleRootUser)
+	customer := model.User{Username: "company", Quota: 200, AffCode: "company-aff", Role: common.RoleCommonUser}
+	require.NoError(t, db.Create(&customer).Error)
+	grant := func(role int, limit int, ref string) bool {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		body := fmt.Sprintf(`{"id":%d,"action":"credit_grant","credit_limit":%d,"ref":%q}`, customer.Id, limit, ref)
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/api/user/manage", strings.NewReader(body))
+		ctx.Set("id", actor.Id)
+		ctx.Set("role", role)
+		ManageUser(ctx)
+		var response struct{ Success bool }
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+		return response.Success
+	}
+	require.False(t, grant(common.RoleCommonUser, 1000, "CR-1"))
+	require.False(t, grant(common.RoleAdminUser, 1000, " "))
+	require.True(t, grant(common.RoleAdminUser, 1000, "CR-1"))
+	// Route two independent, individually limited API keys to the same wallet.
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/tasks", nil)
+	bill := func(ref string, quota int, key *model.Token) (*relaycommon.RelayInfo, error) {
+		info := &relaycommon.RelayInfo{UserId: customer.Id, TokenId: key.Id, TokenKey: key.Key, RequestId: ref,
+			UserSetting:   dto.UserSetting{BillingPreference: "wallet_only", QuotaWarningEnabled: common.GetPointer(false)},
+			TaskRelayInfo: &relaycommon.TaskRelayInfo{},
+			PriceData:     types.PriceData{UsePrice: true, Quota: quota}}
+		if err := service.PreConsumeBilling(ctx, quota, info); err != nil {
+			return nil, err
+		}
+		return info, nil
+	}
+	first := model.Token{UserId: customer.Id, Key: "cash-and-credit-key", RemainQuota: 2000}
+	second := model.Token{UserId: customer.Id, Key: "shared-limit-key", RemainQuota: 2000}
+	require.NoError(t, db.Create(&first).Error)
+	require.NoError(t, db.Create(&second).Error)
+	info, err := bill("credit-task", 350, &first)
+	require.NoError(t, err)
+	require.Equal(t, service.BillingSourceWallet, info.BillingSource)
+	check := func(wallet, debt, repaid int) {
+		t.Helper()
+		u, err := model.GetSelfUserById(customer.Id)
+		require.NoError(t, err)
+		public := buildSelfUserData(u)
+		assert.EqualValues(t, wallet, public["quota"])
+		assert.EqualValues(t, debt, public["credit_used"])
+		assert.EqualValues(t, repaid, public["credit_settled"])
+		assert.EqualValues(t, 1000, public["credit_limit"])
+	}
+	check(-150, 0, 0)
+	require.False(t, grant(common.RoleAdminUser, 149, "CR-2"))
+	_, err = bill("over-limit", 851, &second)
+	require.Error(t, err)
+	// The final cost exceeds all available funding. Post the full amount already
+	// delivered, converting only the credit covered by the account limit.
+	require.NoError(t, service.SettleBilling(ctx, info, 1350))
+	check(-150, 1000, 0)
+	require.EqualValues(t, 1000, info.CreditConsumed)
+	_, err = bill("after-overdraft", 1, &second)
+	require.Error(t, err)
+	task := model.Task{UserId: customer.Id, TaskID: "task-credit", Quota: 1350, Status: model.TaskStatusFailure,
+		PrivateData: model.TaskPrivateData{BillingSource: info.BillingSource, TokenId: first.Id, CreditConsumed: info.CreditConsumed}}
+	require.NoError(t, task.Insert())
+	oldUnit := common.QuotaPerUnit
+	common.QuotaPerUnit = 1
+	t.Cleanup(func() { common.QuotaPerUnit = oldUnit })
+	buy := func(ref string, amount int, paid float64) {
+		t.Helper()
+		order := model.TopUp{UserId: customer.Id, TradeNo: ref, Amount: int64(amount), Money: paid, PaymentMethod: "alipay", PaymentProvider: model.PaymentProviderEpay, Status: common.TopUpStatusPending}
+		require.NoError(t, order.Insert())
+		done, err := model.RechargeEpay(ref, "alipay", "127.0.0.1")
+		require.NoError(t, err)
+		require.False(t, done)
+		done, err = model.RechargeEpay(ref, "alipay", "127.0.0.1")
+		require.NoError(t, err)
+		require.True(t, done)
+	}
+	buy("paid-90", 100, 90)
+	check(-150, 900, 100)
+	buy("paid-1100", 1100, 1100)
+	check(50, 0, 1000)
+	require.True(t, service.RefundTaskQuota(ctx, &task, "failed"))
+	check(1400, 0, 1000)
+	require.NoError(t, db.First(&first, first.Id).Error)
+	assert.Equal(t, 2000, first.RemainQuota)
+}
+
+func TestEnterpriseCreditReservationsAcrossConnections(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	// SQLite serializes writes. The same test exercises concurrent SQL
+	// connections against MySQL and PostgreSQL in the database test matrix.
+	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+		pool, err := db.DB()
+		require.NoError(t, err)
+		pool.SetMaxOpenConns(1)
+	}
+	customer := model.User{Username: "reservation-race", Quota: 40}
+	require.NoError(t, db.Create(&customer).Error)
+	require.NoError(t, model.SetUserCreditLimit(customer.Id, 60))
+
+	const attempts = 16
+	type result struct {
+		ok  bool
+		err error
+	}
+	start := make(chan struct{})
+	results := make(chan result, attempts)
+	for range attempts {
+		go func() {
+			<-start
+			ok, err := model.TryReserveUserQuota(customer.Id, 25)
+			results <- result{ok, err}
+		}()
+	}
+	close(start)
+	admitted := 0
+	for range attempts {
+		res := <-results
+		require.NoError(t, res.err)
+		if res.ok {
+			admitted++
+		}
+	}
+	require.Equal(t, 4, admitted)
+	balance, err := model.GetUserCreditBalance(customer.Id)
+	require.NoError(t, err)
+	require.Equal(t, -60, balance.Quota)
+	require.Zero(t, balance.AvailableWalletQuota())
+
+	for _, actual := range []int{25, 0, 25, 0} {
+		_, err := model.SettleWalletQuota(customer.Id, 25, actual)
+		require.NoError(t, err)
+	}
+	balance, err = model.GetUserCreditBalance(customer.Id)
+	require.NoError(t, err)
+	require.Equal(t, 25, balance.Quota)
+	require.Equal(t, 35, balance.CreditUsed)
+	require.Equal(t, 50, balance.AvailableWalletQuota())
 }

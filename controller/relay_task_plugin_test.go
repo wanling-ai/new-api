@@ -690,3 +690,57 @@ func TestExecuteTaskSubmissionRefundsWhenFinalReserveFails(t *testing.T) {
 	assert.Equal(t, 1, billing.refunds)
 	assert.False(t, c.Writer.Written())
 }
+
+func TestCreditStreamDisconnectAfterAcceptancePersistsTaskAndCharge(t *testing.T) {
+	db, dialect := openTaskDialectDatabase(t, &model.Task{}, &model.User{}, &model.Channel{}, &model.Token{}, &model.Log{})
+	oldDB, oldLogDB := model.DB, model.LOG_DB
+	model.DB, model.LOG_DB = db, db
+	oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
+	oldRedis, oldBatch, oldExport := common.RedisEnabled, common.BatchUpdateEnabled, common.DataExportEnabled
+	common.SetDatabaseTypes(dialect, dialect)
+	common.RedisEnabled, common.BatchUpdateEnabled, common.DataExportEnabled = false, false, false
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = oldDB, oldLogDB
+		common.SetDatabaseTypes(oldMain, oldLog)
+		common.RedisEnabled, common.BatchUpdateEnabled, common.DataExportEnabled = oldRedis, oldBatch, oldExport
+	})
+	user := model.User{Username: "delivered-credit", CreditLimit: 100, AffCode: "delivered"}
+	channel := model.Channel{Id: 1, Name: "credit-stream", Type: constant.ChannelTypeTaskPlugin}
+	require.NoError(t, db.Create(&user).Error)
+	require.NoError(t, db.Create(&channel).Error)
+	c := taskSubmissionTestContext()
+	requestCtx, cancel := context.WithCancel(c.Request.Context())
+	defer cancel()
+	c.Request = c.Request.WithContext(requestCtx)
+	info := taskSubmissionRelayInfo(nil)
+	info.UserId = user.Id
+	info.IsPlayground = true
+	info.RequestId = "delivered-credit-stream"
+	info.UserSetting.QuotaWarningEnabled = common.GetPointer(false)
+	info.UserSetting.BillingPreference = "wallet_only"
+	info.PriceData = types.PriceData{UsePrice: true, Quota: 80}
+	outcome, apiErr := executeTaskSubmissionWith(c, info, func(c *gin.Context, info *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+		require.Nil(t, service.PreConsumeBilling(c, 80, info))
+		_, err := c.Writer.Write([]byte("data: delivered\n\n"))
+		require.NoError(t, err)
+		cancel()
+		info.PriceData.Quota = 130
+		return &relay.TaskSubmitResult{UpstreamTaskID: "accepted", Platform: constant.TaskPlatform("plugin"), Quota: 130}, nil
+	})
+	require.Nil(t, apiErr)
+	require.NotNil(t, outcome)
+	require.NotZero(t, outcome.Task.ID)
+	stored, err := model.GetUserCreditBalance(user.Id)
+	require.NoError(t, err)
+	require.Equal(t, 100, stored.CreditUsed)
+	require.Equal(t, -30, stored.Quota)
+	require.Equal(t, 130, stored.UsedQuota)
+	var task model.Task
+	require.NoError(t, db.First(&task, outcome.Task.ID).Error)
+	require.Equal(t, 100, task.PrivateData.CreditConsumed)
+	require.Equal(t, 130, task.Quota)
+	var log model.Log
+	require.NoError(t, db.Where("user_id = ? AND type = ?", user.Id, model.LogTypeConsume).Take(&log).Error)
+	require.Equal(t, 130, log.Quota)
+	require.Equal(t, 100, log.CreditConsumed)
+}

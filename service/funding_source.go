@@ -33,17 +33,29 @@ type FundingSource interface {
 var ErrInsufficientWalletQuota = errors.New("wallet quota insufficient")
 
 type WalletFunding struct {
-	userId   int
-	consumed int // 实际预扣的用户额度
+	userId         int
+	creditConsumed int
+	consumed       int // 实际预扣的用户额度
 }
 
 func (w *WalletFunding) Source() string { return BillingSourceWallet }
 
 func (w *WalletFunding) PreConsume(amount int) error {
+	return w.reserve(amount, true)
+}
+
+func (w *WalletFunding) reserve(amount int, requireAvailable bool) error {
 	if amount <= 0 {
 		return nil
 	}
-	reserved, err := model.TryReserveUserQuota(w.userId, amount)
+	var reserved bool
+	var err error
+	if requireAvailable {
+		reserved, err = model.TryReserveUserQuota(w.userId, amount)
+	} else {
+		err = model.DecreaseUserQuota(w.userId, amount, true)
+		reserved = err == nil
+	}
 	if err != nil {
 		return err
 	}
@@ -56,22 +68,30 @@ func (w *WalletFunding) PreConsume(amount int) error {
 }
 
 func (w *WalletFunding) Settle(delta int) error {
-	if delta == 0 {
-		return nil
+	credit, err := model.SettleWalletQuota(w.userId, w.consumed, w.consumed+delta)
+	if err == nil {
+		w.creditConsumed = credit
 	}
-	if delta > 0 {
-		return model.DecreaseUserQuota(w.userId, delta, false)
-	}
-	return model.IncreaseUserQuota(w.userId, -delta, false)
+	return err
 }
 
 func (w *WalletFunding) Refund() error {
-	if w.consumed <= 0 {
+	return w.release(w.consumed)
+}
+
+func (w *WalletFunding) release(amount int) error {
+	if amount <= 0 {
 		return nil
 	}
-	// IncreaseUserQuota 是 quota += N 的非幂等操作，不能重试，否则会多退额度。
-	// 订阅的 RefundSubscriptionPreConsume 有 requestId 幂等保护所以可以重试。
-	return model.IncreaseUserQuota(w.userId, w.consumed, false)
+	_, err := model.SettleWalletQuota(w.userId, amount, 0)
+	if errors.Is(err, model.ErrWalletSettlementRolledBack) {
+		_, err = model.SettleWalletQuota(w.userId, amount, 0)
+	}
+	if err != nil {
+		return err
+	}
+	w.consumed -= amount
+	return nil
 }
 
 // ---------------------------------------------------------------------------

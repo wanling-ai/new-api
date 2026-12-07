@@ -117,6 +117,7 @@ export function UsersMutateDrawer({
   const { triggerRefresh, requestVerification } = useUsers()
   const currentUser = useAuthStore((s) => s.auth.user)
   const [isSubmitting, setIsSubmitting] = useState(false)
+  const [loadedUser, setLoadedUser] = useState<User>()
   const [quotaDialogOpen, setQuotaDialogOpen] = useState(false)
   // Matrix as loaded from the server; an unchanged matrix is not resubmitted so
   // routine edits of an administrator do not require step-up verification.
@@ -145,23 +146,50 @@ export function UsersMutateDrawer({
 
   // Load existing data when updating
   useEffect(() => {
+    let active = true
+    setLoadedUser(undefined)
     if (open && isUpdate && currentRow) {
       // For update, fetch fresh data
       getUser(currentRow.id)
         .then((result) => {
+          if (!active) return
           if (result.success && result.data) {
+            setLoadedUser(result.data)
             loadedPermissions.current = result.data.admin_permissions
             form.reset(transformUserToFormDefaults(result.data))
           } else {
             handleServerError(result, t('Failed to load'))
           }
         })
-        .catch((error) => handleServerError(error, t('Failed to load')))
+        .catch((error) => {
+          if (active) handleServerError(error, t('Failed to load'))
+        })
     } else if (open && !isUpdate) {
       // For create, reset to defaults
       form.reset(USER_FORM_DEFAULT_VALUES)
     }
+    return () => {
+      active = false
+    }
   }, [open, isUpdate, currentRow, form, t])
+
+  const quotaUserId = open && quotaDialogOpen ? currentRow?.id : undefined
+  useEffect(() => {
+    if (!quotaUserId) return
+    let active = true
+    getUser(quotaUserId)
+      .then((result) => {
+        if (!active) return
+        const { data } = requireServerSuccess(result)
+        if (data) setLoadedUser(data)
+      })
+      .catch((error) => {
+        if (active) handleServerError(error, t('Failed to load'))
+      })
+    return () => {
+      active = false
+    }
+  }, [quotaUserId, t])
 
   const { meta: currencyMeta } = getCurrencyDisplay()
   const currencyLabel = getCurrencyLabel()
@@ -170,6 +198,14 @@ export function UsersMutateDrawer({
   const currentQuotaRaw = form.watch('quota_dollars') || 0
   const selectedRole = form.watch('role')
   const canEditAdminPermissions = currentUser?.role === ROLE.SUPER_ADMIN
+  const canManageCredit = !!(
+    currentRow &&
+    loadedUser?.id === currentRow.id &&
+    currentUser &&
+    currentUser.role >= ROLE.ADMIN &&
+    (currentUser.role === ROLE.SUPER_ADMIN ||
+      currentUser.role > loadedUser.role)
+  )
   const targetIsAdmin = (selectedRole ?? currentRow?.role ?? 0) >= ROLE.ADMIN
 
   const onSubmit = async (data: UserFormValues) => {
@@ -265,6 +301,7 @@ export function UsersMutateDrawer({
     try {
       const result = requireServerSuccess(await getUser(currentRow.id))
       if (result.success && result.data) {
+        setLoadedUser(result.data)
         loadedPermissions.current = result.data.admin_permissions
         form.reset(transformUserToFormDefaults(result.data))
       }
@@ -607,12 +644,17 @@ export function UsersMutateDrawer({
       </Sheet>
 
       {/* Adjust Quota Dialog */}
-      {currentRow && (
+      {currentRow && quotaDialogOpen && (
         <UserQuotaDialog
           open={quotaDialogOpen}
           onOpenChange={setQuotaDialogOpen}
           userId={currentRow.id}
-          currentQuota={parseQuotaFromDollars(currentQuotaRaw || 0)}
+          creditUser={canManageCredit ? loadedUser : undefined}
+          currentQuota={
+            loadedUser?.id === currentRow.id
+              ? loadedUser.quota
+              : parseQuotaFromDollars(currentQuotaRaw || 0)
+          }
           onSuccess={refreshUserData}
         />
       )}

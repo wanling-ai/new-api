@@ -56,6 +56,7 @@ func sanitizeClickHouseLikePattern(input string) (string, error) {
 }
 
 type Log struct {
+	CreditConsumed    int    `json:"credit_consumed" gorm:"default:0"`
 	Id                int    `json:"id" gorm:"index:idx_created_at_id,priority:2;index:idx_user_id_id,priority:2"`
 	UserId            int    `json:"user_id" gorm:"index;index:idx_user_id_id,priority:1"`
 	CreatedAt         int64  `json:"created_at" gorm:"bigint;index:idx_created_at_id,priority:1;index:idx_created_at_type"`
@@ -345,6 +346,7 @@ func RecordErrorLog(c *gin.Context, userId int, channelId int, modelName string,
 }
 
 type RecordConsumeLogParams struct {
+	CreditConsumed   int               `json:"credit_consumed"`
 	ChannelId        int               `json:"channel_id"`
 	PromptTokens     int               `json:"prompt_tokens"`
 	CompletionTokens int               `json:"completion_tokens"`
@@ -365,7 +367,7 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 	// Request plugin report hooks read what the request settled, whether or
 	// not consume logs are kept.
 	common.SetContextKey(c, constant.ContextKeyConsumeLog, &params)
-	if !common.LogConsumeEnabled {
+	if !common.LogConsumeEnabled && params.CreditConsumed == 0 {
 		return
 	}
 	logger.LogInfo(c, common.LogText("record consume log: userId=%d, params=%s", userId, common.GetJsonString(params)))
@@ -388,6 +390,7 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 		}
 	}
 	log := &Log{
+		CreditConsumed:   params.CreditConsumed,
 		UserId:           userId,
 		Username:         username,
 		CreatedAt:        createdAt,
@@ -447,23 +450,24 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 }
 
 type RecordTaskBillingLogParams struct {
-	UserId    int
-	LogType   int
-	Content   []*common.Message
-	ChannelId int
-	ModelName string
-	Quota     int
-	TokenId   int
-	Group     string
-	Other     *LogOther
-	NodeName  string // 任务发起节点；为空时回退当前节点
+	CreditConsumed int `json:"credit_consumed"`
+	UserId         int
+	LogType        int
+	Content        []*common.Message
+	ChannelId      int
+	ModelName      string
+	Quota          int
+	TokenId        int
+	Group          string
+	Other          *LogOther
+	NodeName       string // 任务发起节点；为空时回退当前节点
 	// StandardQuota is Quota computed with the group ratio as 1; only consume
 	// logs record it.
 	StandardQuota int
 }
 
 func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
-	if params.LogType == LogTypeConsume && !common.LogConsumeEnabled {
+	if params.LogType == LogTypeConsume && !common.LogConsumeEnabled && params.CreditConsumed == 0 {
 		return
 	}
 	username, _ := GetUsernameById(params.UserId, false)
@@ -483,18 +487,19 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 		accounting = newConsumeCostAccounting(params.ChannelId, params.StandardQuota, other)
 	}
 	log := &Log{
-		UserId:    params.UserId,
-		Username:  username,
-		CreatedAt: createdAt,
-		Type:      params.LogType,
-		Content:   other.setContent(params.Content),
-		TokenName: tokenName,
-		ModelName: params.ModelName,
-		Quota:     params.Quota,
-		ChannelId: params.ChannelId,
-		TokenId:   params.TokenId,
-		Group:     params.Group,
-		Other:     other.JSONString(),
+		CreditConsumed: params.CreditConsumed,
+		UserId:         params.UserId,
+		Username:       username,
+		CreatedAt:      createdAt,
+		Type:           params.LogType,
+		Content:        other.setContent(params.Content),
+		TokenName:      tokenName,
+		ModelName:      params.ModelName,
+		Quota:          params.Quota,
+		ChannelId:      params.ChannelId,
+		TokenId:        params.TokenId,
+		Group:          params.Group,
+		Other:          other.JSONString(),
 	}
 	if params.LogType == LogTypeConsume {
 		log.StandardQuota = &accounting.StandardQuota

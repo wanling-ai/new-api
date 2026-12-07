@@ -1,5 +1,12 @@
 package model
 
+import (
+	"context"
+
+	"github.com/QuantumNous/new-api/common"
+	"gorm.io/gorm"
+)
+
 type Midjourney struct {
 	Id          int    `json:"id"`
 	Code        int    `json:"code"`
@@ -24,6 +31,7 @@ type Midjourney struct {
 	Buttons     string `json:"buttons"`
 	Properties  string `json:"properties"`
 
+	CreditConsumed   int `json:"-" gorm:"default:0"`
 	TokenId          int `json:"-" gorm:"default:0"`
 	BillingChannelId int `json:"-" gorm:"default:0"`
 }
@@ -173,10 +181,45 @@ func (midjourney *Midjourney) Update() error {
 	return err
 }
 
-func (midjourney *Midjourney) UpdateBillingState() error {
-	return DB.Model(midjourney).
-		Select("quota", "token_id", "billing_channel_id").
-		Updates(midjourney).Error
+// InsertWithWalletCharge publishes an accepted job with exactly the funding
+// and token debits its failure path is allowed to refund.
+func (t *Midjourney) InsertWithWalletCharge(tokenID int, tokenKey string) error {
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		credit, err := settleWalletQuotaTx(tx, t.UserId, 0, t.Quota, true)
+		if err != nil {
+			return err
+		}
+		if tokenID > 0 {
+			if err := decreaseTokenQuota(tx, tokenID, t.Quota); err != nil {
+				return err
+			}
+		}
+		t.CreditConsumed, t.TokenId = credit, tokenID
+		return tx.Create(t).Error
+	})
+	if err != nil {
+		t.Id, t.CreditConsumed, t.TokenId = 0, 0, 0
+		return err
+	}
+	syncWalletQuotaCache(t.UserId, t.CreditConsumed-t.Quota, "Midjourney charge")
+	if common.RedisEnabled && tokenID > 0 {
+		if _, err := cacheApplyTokenQuotaDelta(tokenID, tokenKey, -int64(t.Quota)); err != nil {
+			common.SysError(err.Error())
+		}
+	}
+	return nil
+}
+
+func (t *Midjourney) RefundWalletQuota() (bool, int, error) {
+	row := &Midjourney{Id: t.Id}
+	won, reduced, err := refundTaskWallet(row, int64(t.Id), t.UserId, t.Quota, t.Quota, t.CreditConsumed, func(tx *gorm.DB, remaining int) error {
+		return tx.Model(row).Update("credit_consumed", remaining).Error
+	})
+	if won {
+		t.Quota = 0
+		t.CreditConsumed -= reduced
+	}
+	return won, reduced, err
 }
 
 func (midjourney *Midjourney) GetBillingChannelId() int {
@@ -192,11 +235,31 @@ func (midjourney *Midjourney) GetBillingChannelId() int {
 // UpdateWithStatus performs a conditional UPDATE guarded by fromStatus (CAS).
 // Uses Model().Select("*").Updates() to avoid GORM Save()'s INSERT fallback.
 func (midjourney *Midjourney) UpdateWithStatus(fromStatus string) (bool, error) {
-	result := DB.Model(midjourney).Where("status = ?", fromStatus).Select("*").Updates(midjourney)
+	result := midjourney.statusUpdate(DB, fromStatus).
+		Select("*").Omit("quota", "credit_consumed", "token_id", "billing_channel_id").
+		Updates(midjourney)
 	if result.Error != nil {
 		return false, result.Error
 	}
 	return result.RowsAffected > 0, nil
+}
+
+func (t *Midjourney) statusUpdate(tx *gorm.DB, from string) *gorm.DB {
+	return tx.Model(t).Where("status = ? AND (progress IS NULL OR progress <> ? OR status = ?)", from, "100%", t.Status)
+}
+
+func (t *Midjourney) FailAndRefund(ctx context.Context, from string) (bool, int, error) {
+	next := *t
+	next.Quota, next.CreditConsumed = 0, 0
+	won, credit, err := refundTerminalTask(ctx, t.UserId, t.Quota, t.CreditConsumed, t.TokenId, 0, func(tx *gorm.DB) (bool, error) {
+		result := next.statusUpdate(tx, from).Where("quota = ?", t.Quota).
+			Select("*").Omit("token_id", "billing_channel_id").Updates(&next)
+		return result.RowsAffected > 0, result.Error
+	})
+	if won {
+		*t = next
+	}
+	return won, credit, err
 }
 
 func MjBulkUpdate(mjIds []string, params map[string]any) error {

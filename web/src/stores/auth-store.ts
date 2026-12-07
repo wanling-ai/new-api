@@ -37,6 +37,9 @@ export interface AuthUser {
   status?: number
   group?: string
   quota?: number
+  credit_limit?: number
+  credit_used?: number
+  credit_settled?: number
   used_quota?: number
   request_count?: number
   aff_code?: string

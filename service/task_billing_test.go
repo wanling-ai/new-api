@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -57,6 +58,7 @@ func TestMain(m *testing.M) {
 		&model.Channel{},
 		&model.Midjourney{},
 		&model.TopUp{},
+		&model.FundEntry{},
 		&model.UserSubscription{},
 		&model.SystemTask{},
 		&model.SystemTaskLock{},
@@ -81,6 +83,7 @@ func truncate(t *testing.T) {
 		model.DB.Exec("DELETE FROM channels")
 		model.DB.Exec("DELETE FROM midjourneys")
 		model.DB.Exec("DELETE FROM top_ups")
+		model.DB.Exec("DELETE FROM fund_entries")
 		model.DB.Exec("DELETE FROM user_subscriptions")
 		model.DB.Exec("DELETE FROM system_task_locks")
 		model.DB.Exec("DELETE FROM system_tasks")
@@ -606,37 +609,6 @@ func TestPrepareMidjourneyTaskBillingKeepsUnbilledMarkerClear(t *testing.T) {
 	assert.Zero(t, task.BillingChannelId)
 }
 
-func TestSettleMidjourneyTaskBillingRequiresPersistedTask(t *testing.T) {
-	truncate(t)
-
-	const userID, tokenID, channelID = 49, 49, 49
-	const initialUserQuota, initialTokenQuota, chargedQuota = 10000, 5000, 3000
-	seedUser(t, userID, initialUserQuota)
-	seedToken(t, tokenID, userID, "sk-midjourney-unpersisted", initialTokenQuota)
-	seedChannel(t, channelID)
-
-	relayInfo := &relaycommon.RelayInfo{
-		UserId:    userID,
-		TokenId:   tokenID,
-		TokenKey:  "sk-midjourney-unpersisted",
-		UserQuota: initialUserQuota,
-		ChannelMeta: &relaycommon.ChannelMeta{
-			ChannelId: channelID,
-		},
-	}
-	task := &model.Midjourney{UserId: userID, ChannelId: channelID}
-	prepared, err := PrepareMidjourneyTaskBilling(relayInfo, task, chargedQuota, true)
-	require.NoError(t, err)
-	require.True(t, prepared)
-
-	billed, err := SettleMidjourneyTaskBilling(relayInfo, task, prepared)
-
-	require.Error(t, err)
-	assert.False(t, billed)
-	assert.Equal(t, initialUserQuota, getUserQuota(t, userID))
-	assert.Equal(t, initialTokenQuota, getTokenRemainQuota(t, tokenID))
-}
-
 func TestMidjourneyRefundRestoresEveryAccountingElementOnBillingChannel(t *testing.T) {
 	truncate(t)
 	ctx := context.Background()
@@ -672,9 +644,8 @@ func TestMidjourneyRefundRestoresEveryAccountingElementOnBillingChannel(t *testi
 	assert.Equal(t, chargedQuota, task.Quota)
 	assert.Zero(t, task.TokenId)
 	assert.Equal(t, billingChannelID, task.BillingChannelId)
-	require.NoError(t, task.Insert())
 
-	billed, err := SettleMidjourneyTaskBilling(relayInfo, task, prepared)
+	billed, err := InsertAndBillMidjourneyTask(relayInfo, task, prepared)
 	require.NoError(t, err)
 	require.True(t, billed)
 	assert.Equal(t, initialUserQuota-chargedQuota, getUserQuota(t, userID))
@@ -711,7 +682,7 @@ func TestMidjourneyRefundRestoresEveryAccountingElementOnBillingChannel(t *testi
 	assert.Equal(t, int64(1), countLogs(t))
 }
 
-func TestSettleMidjourneyTaskBillingFundingFailureClearsMarkers(t *testing.T) {
+func TestMidjourneyFundingFailureRollsBackTaskInsert(t *testing.T) {
 	truncate(t)
 
 	const userID, tokenID, channelID = 52, 52, 52
@@ -733,7 +704,6 @@ func TestSettleMidjourneyTaskBillingFundingFailureClearsMarkers(t *testing.T) {
 	prepared, err := PrepareMidjourneyTaskBilling(relayInfo, task, chargedQuota, true)
 	require.NoError(t, err)
 	require.True(t, prepared)
-	require.NoError(t, task.Insert())
 
 	require.NoError(t, model.DB.Exec(`
 		CREATE TRIGGER fail_midjourney_user_update
@@ -747,16 +717,13 @@ func TestSettleMidjourneyTaskBillingFundingFailureClearsMarkers(t *testing.T) {
 		model.DB.Exec("DROP TRIGGER IF EXISTS fail_midjourney_user_update")
 	})
 
-	billed, err := SettleMidjourneyTaskBilling(relayInfo, task, prepared)
+	billed, err := InsertAndBillMidjourneyTask(relayInfo, task, prepared)
 
 	require.Error(t, err)
 	assert.False(t, billed)
 	assert.Equal(t, initialUserQuota, getUserQuota(t, userID))
 	assert.Equal(t, initialTokenQuota, getTokenRemainQuota(t, tokenID))
-	persisted := getMidjourneyTask(t, task.Id)
-	assert.Zero(t, persisted.Quota)
-	assert.Zero(t, persisted.TokenId)
-	assert.Zero(t, persisted.BillingChannelId)
+	require.Nil(t, model.GetByOnlyMJId(task.MjId))
 	usedQuota, requestCount := getUserUsageAccounting(t, userID)
 	assert.Zero(t, usedQuota)
 	assert.Zero(t, requestCount)
@@ -764,9 +731,8 @@ func TestSettleMidjourneyTaskBillingFundingFailureClearsMarkers(t *testing.T) {
 	assert.Zero(t, countLogs(t))
 }
 
-func TestSettleMidjourneyTaskBillingTokenFailureKeepsFundingRefundable(t *testing.T) {
+func TestMidjourneyTokenFailureRollsBackWalletAndTask(t *testing.T) {
 	truncate(t)
-	ctx := context.Background()
 
 	const userID, tokenID, channelID = 53, 53, 53
 	const initialUserQuota, initialTokenQuota, chargedQuota = 10000, 5000, 3000
@@ -787,7 +753,6 @@ func TestSettleMidjourneyTaskBillingTokenFailureKeepsFundingRefundable(t *testin
 	prepared, err := PrepareMidjourneyTaskBilling(relayInfo, task, chargedQuota, true)
 	require.NoError(t, err)
 	require.True(t, prepared)
-	require.NoError(t, task.Insert())
 
 	require.NoError(t, model.DB.Exec(`
 		CREATE TRIGGER fail_midjourney_token_update
@@ -801,29 +766,15 @@ func TestSettleMidjourneyTaskBillingTokenFailureKeepsFundingRefundable(t *testin
 		model.DB.Exec("DROP TRIGGER IF EXISTS fail_midjourney_token_update")
 	})
 
-	billed, err := SettleMidjourneyTaskBilling(relayInfo, task, prepared)
+	billed, err := InsertAndBillMidjourneyTask(relayInfo, task, prepared)
 
 	require.Error(t, err)
-	require.True(t, billed)
-	assert.Equal(t, initialUserQuota-chargedQuota, getUserQuota(t, userID))
-	assert.Equal(t, initialTokenQuota, getTokenRemainQuota(t, tokenID))
-	assert.Zero(t, getTokenUsedQuota(t, tokenID))
-	persisted := getMidjourneyTask(t, task.Id)
-	assert.Equal(t, chargedQuota, persisted.Quota)
-	assert.Zero(t, persisted.TokenId)
-	assert.Equal(t, channelID, persisted.BillingChannelId)
-
-	seedChargedAccounting(t, userID, channelID, 0, chargedQuota, 1)
-	assert.True(t, RefundMidjourneyQuota(ctx, task, "token settlement failed"))
+	require.False(t, billed)
 	assert.Equal(t, initialUserQuota, getUserQuota(t, userID))
 	assert.Equal(t, initialTokenQuota, getTokenRemainQuota(t, tokenID))
-	usedQuota, requestCount := getUserUsageAccounting(t, userID)
-	assert.Zero(t, usedQuota)
-	assert.Equal(t, 1, requestCount)
-	assert.Zero(t, getChannelUsedQuota(t, channelID))
-	log := getLastLog(t)
-	require.NotNil(t, log)
-	assert.Zero(t, log.TokenId)
+	assert.Zero(t, getTokenUsedQuota(t, tokenID))
+	require.Nil(t, model.GetByOnlyMJId(task.MjId))
+	assert.Zero(t, countLogs(t))
 }
 
 func TestPrepareMidjourneyTaskBillingRejectsSubscriptionBeforeCharge(t *testing.T) {
@@ -1809,4 +1760,89 @@ func TestSettle_TokenRecalcFallsBackToCompletionTokens(t *testing.T) {
 			assert.Equal(t, testCase.wantQuota, task.Quota)
 		})
 	}
+}
+
+// Ported from reputationly/new-api's TestTaskRefund_AfterCreditSettlement and
+// TestTaskAdjustFunding_WalletRefundSplitsCreditAndCash. Each refund goes
+// through the persisted task seen by a polling worker.
+func TestTaskRefundAfterCreditSettlement(t *testing.T) {
+	for _, tc := range []struct {
+		name                                                   string
+		charge, credit, paid, target, cashRefund, creditRefund int
+	}{
+		{"fully settled", 300, 300, 300, 0, 300, 0},
+		{"partly settled", 300, 300, 200, 0, 200, 100},
+		{"unsettled", 300, 300, 0, 0, 0, 300},
+		{"cash and credit", 1000, 300, 0, 0, 700, 300},
+		{"downward recalculation", 300, 300, 200, 100, 100, 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			truncate(t)
+			const uid = 9703
+			seedUser(t, uid, 0)
+			seedChannel(t, uid)
+			seedToken(t, uid, uid, "credit-test", 1000-tc.charge)
+			require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", uid).Updates(map[string]any{"credit_limit": 1000, "credit_used": tc.credit}).Error)
+			task := makeTask(uid, uid, tc.charge, uid, BillingSourceWallet, 0)
+			task.PrivateData.CreditConsumed = tc.credit
+			require.NoError(t, task.Insert())
+			seedChargedAccounting(t, uid, uid, uid, tc.charge, 1)
+			if tc.paid > 0 {
+				order := model.TopUp{UserId: uid, TradeNo: "refund-scenario-" + tc.name, Amount: int64(tc.paid), PaymentProvider: model.PaymentProviderCreem, Status: common.TopUpStatusPending}
+				require.NoError(t, order.Insert())
+				require.NoError(t, model.ManualCompleteTopUp(order.TradeNo, ""))
+			}
+			// Full refunds can arrive from concurrent workers with stale snapshots.
+			if tc.target == 0 {
+				var wg sync.WaitGroup
+				for range 2 {
+					copy := *task
+					wg.Go(func() { RefundTaskQuota(t.Context(), &copy, "test") })
+				}
+				wg.Wait()
+			} else {
+				copy := *task
+				RecalculateTaskQuota(t.Context(), task, tc.target, common.NewMessage("test"))
+				RecalculateTaskQuota(t.Context(), &copy, tc.target, common.NewMessage("retry"))
+			}
+			u, err := model.GetUserCreditBalance(uid)
+			require.NoError(t, err)
+			require.Equal(t, tc.cashRefund, u.Quota)
+			require.Equal(t, tc.credit-tc.paid-tc.creditRefund, u.CreditUsed)
+			require.Equal(t, tc.paid, u.CreditSettled)
+			var stored model.Task
+			require.NoError(t, model.DB.First(&stored, task.ID).Error)
+			require.Equal(t, tc.target, stored.Quota)
+			require.Equal(t, tc.credit-tc.creditRefund, stored.PrivateData.CreditConsumed)
+			var logs []model.Log
+			require.NoError(t, model.LOG_DB.Where("user_id = ? AND type = ?", uid, model.LogTypeRefund).Find(&logs).Error)
+			require.Len(t, logs, 1)
+			require.Equal(t, tc.creditRefund, logs[0].CreditConsumed)
+			require.Equal(t, tc.charge-tc.target, logs[0].Quota)
+			var token model.Token
+			require.NoError(t, model.DB.First(&token, uid).Error)
+			require.Equal(t, 1000-tc.target, token.RemainQuota)
+		})
+	}
+}
+
+func TestRecalculateTopUpChargeSettlesOverdraft(t *testing.T) {
+	truncate(t)
+	const uid = 9701
+	seedUser(t, uid, 0)
+	seedChannel(t, uid)
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", uid).Updates(map[string]any{"credit_limit": 1300, "credit_used": 1000}).Error)
+	task := makeTask(uid, uid, 1000, 0, BillingSourceWallet, 0)
+	task.PrivateData.CreditConsumed = 1000
+	require.NoError(t, task.Insert())
+	seedChargedAccounting(t, uid, uid, 0, 1000, 1)
+	RecalculateTaskQuota(context.Background(), task, 1500, common.NewMessage("test"))
+	u, err := model.GetUserCreditBalance(uid)
+	require.NoError(t, err)
+	require.Equal(t, 1300, u.CreditUsed)
+	require.Equal(t, -200, u.Quota)
+	require.Equal(t, 1300, task.PrivateData.CreditConsumed)
+	log := getLastLog(t)
+	require.Equal(t, 500, log.Quota)
+	require.Equal(t, 300, log.CreditConsumed)
 }

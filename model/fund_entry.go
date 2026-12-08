@@ -10,7 +10,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 )
 
@@ -45,34 +44,43 @@ const (
 
 var ErrPaymentReferenceRecorded = errors.New("payment reference already recorded")
 
-// RecordAdminCashPrepay ports the fork's administrator prepay operation.
-// The payment reference identifies one receipt across all customer accounts.
+type CashInflowResult struct {
+	CreditRepaid int64
+	WalletAdded  int64
+}
+
 func RecordAdminCashPrepay(entry FundEntry, operatorRole int) (int64, error) {
+	result, err := RecordAdminCashPayment(entry, operatorRole)
+	return result.CreditRepaid, err
+}
+
+// The payment reference identifies one receipt across all customer accounts.
+func RecordAdminCashPayment(entry FundEntry, operatorRole int) (CashInflowResult, error) {
 	digest := sha256.Sum256([]byte(strings.ToUpper(entry.RefId)))
 	entry.RefId = fmt.Sprintf("%x", digest[:30])
 	entry.RefType = FundRefAdminOp
 	entry.Source = FundSourceAdminCash
 
-	var repaid int64
+	var result CashInflowResult
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		var err error
-		repaid, err = applyCashInflowTx(tx, entry, nil, &operatorRole)
+		result, err = applyCashInflowTx(tx, entry, nil, &operatorRole)
 		return err
 	})
 	if err != nil {
 		if errors.Is(err, ErrUserQuotaPermission) {
-			return 0, err
+			return CashInflowResult{}, err
 		}
 		// The unique index is the final guard when operators submit the same
 		// receipt concurrently, including for different customer accounts.
 		var existing FundEntry
 		if DB.Select("id").Where("ref_type = ? AND ref_id = ?", entry.RefType, entry.RefId).Take(&existing).Error == nil {
-			return 0, ErrPaymentReferenceRecorded
+			return CashInflowResult{}, ErrPaymentReferenceRecorded
 		}
-		return 0, err
+		return CashInflowResult{}, err
 	}
-	syncWalletQuotaCache(entry.UserId, int(entry.QuotaDelta-repaid), "offline payment")
-	return repaid, nil
+	syncWalletQuotaCache(entry.UserId, int(result.WalletAdded), "offline payment")
+	return result, nil
 }
 
 // TopUp.TradeNo can hold 255 characters. The upstream ledger key allows 64,
@@ -88,54 +96,69 @@ func fundEntryRef(ref, suffix string) string {
 // ApplyCashInflowTx repays outstanding credit, then adds any remainder to the
 // wallet. The caller locks the pending order and commits its status, both fund
 // entries and the user balances in the same transaction.
-func ApplyCashInflowTx(tx *gorm.DB, entry FundEntry, userUpdates map[string]any) (int64, error) {
-	return applyCashInflowTx(tx, entry, userUpdates, nil)
-}
-
-func applyCashInflowTx(tx *gorm.DB, entry FundEntry, userUpdates map[string]any, operatorRole *int) (int64, error) {
+func applyCashInflowTx(tx *gorm.DB, entry FundEntry, userUpdates map[string]any, operatorRole *int) (CashInflowResult, error) {
 	if entry.QuotaDelta <= 0 || entry.QuotaDelta > common.MaxWalletQuota || entry.CashFen < 0 {
-		return 0, ErrInvalidTopUpQuota
+		return CashInflowResult{}, ErrInvalidTopUpQuota
 	}
 	if entry.RefType == "" || entry.RefId == "" {
-		return 0, errors.New("missing cash inflow reference")
+		return CashInflowResult{}, errors.New("missing cash inflow reference")
 	}
 	lockedUser, err := creditUserForUpdate(tx, entry.UserId)
 	if err != nil {
-		return 0, err
+		return CashInflowResult{}, err
 	}
 	var user User
-	if err := lockForUpdate(lockedUser).Select("quota", "credit_used", "credit_settled", "role").Take(&user).Error; err != nil {
-		return 0, err
+	if err := lockForUpdate(lockedUser).Select("id", "quota", "credit_used", "credit_settled", "role", "customer_billing_started_at").Take(&user).Error; err != nil {
+		return CashInflowResult{}, err
 	}
 	if operatorRole != nil && *operatorRole != common.RoleRootUser && *operatorRole <= user.Role {
-		return 0, ErrUserQuotaPermission
+		return CashInflowResult{}, ErrUserQuotaPermission
+	}
+	if entry.CreatedAt == 0 {
+		entry.CreatedAt = common.GetTimestamp()
 	}
 	settled := min(entry.QuotaDelta, int64(max(user.CreditUsed, 0)))
-	settledFen := decimal.NewFromInt(entry.CashFen).Mul(decimal.NewFromInt(settled)).
-		DivRound(decimal.NewFromInt(entry.QuotaDelta), 0).IntPart()
 	prepay := entry
 	prepay.Account, prepay.Kind = FundAccountCash, FundKindPrepay
 	prepay.RefId = fundEntryRef(entry.RefId, "")
 	prepay.QuotaDelta -= settled
-	prepay.CashFen -= settledFen
+	prepay.CashFen -= receiptProportionalFen(entry, settled)
+	plan, err := planCustomerBillCashInflow(tx, user, entry)
+	if err != nil {
+		return CashInflowResult{}, err
+	}
+	if plan != nil {
+		settled = plan.repaidQuota
+		prepay.QuotaDelta, prepay.CashFen = plan.walletQuota, plan.walletFen
+	}
 	if int64(user.Quota) > common.MaxWalletQuota-prepay.QuotaDelta || int64(user.CreditSettled) > math.MaxInt64-settled {
-		return 0, ErrTopUpQuotaLimitExceeded
+		return CashInflowResult{}, ErrTopUpQuotaLimitExceeded
 	}
 	// A completed order returns before entering this function. A conflicting
 	// ledger entry on a still-pending order must roll back the order, on every
 	// dialect (MySQL's affected-row counts vary with clientFoundRows).
 	if err := tx.Create(&prepay).Error; err != nil {
-		return 0, err
+		return CashInflowResult{}, err
 	}
-	if settled > 0 {
+	settledFen := entry.CashFen - prepay.CashFen
+	if settled > 0 || settledFen > 0 {
 		entry.Account, entry.Kind = FundAccountCredit, FundKindARSettle
 		entry.QuotaDelta, entry.CashFen = -settled, settledFen
 		entry.RefId = fundEntryRef(entry.RefId, ":ar")
 		if err := tx.Create(&entry).Error; err != nil {
-			return 0, err
+			return CashInflowResult{}, err
+		}
+		if plan != nil {
+			if err := plan.persist(tx, entry.Id); err != nil {
+				return CashInflowResult{}, err
+			}
 		}
 	}
 
+	result := CashInflowResult{CreditRepaid: settled, WalletAdded: prepay.QuotaDelta}
+	if settled == 0 && prepay.QuotaDelta == 0 && len(userUpdates) == 0 {
+		return result, nil
+	}
 	updates := make(map[string]any, len(userUpdates)+3)
 	maps.Copy(updates, userUpdates)
 	updates["quota"] = gorm.Expr("quota + ?", prepay.QuotaDelta)
@@ -147,10 +170,10 @@ func applyCashInflowTx(tx *gorm.DB, entry FundEntry, userUpdates map[string]any,
 	}
 	res := update.Updates(updates)
 	if res.Error != nil {
-		return 0, res.Error
+		return CashInflowResult{}, res.Error
 	}
 	if res.RowsAffected != 1 {
-		return 0, errors.New("cash inflow balance changed")
+		return CashInflowResult{}, errors.New("cash inflow balance changed")
 	}
-	return settled, nil
+	return result, nil
 }

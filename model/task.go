@@ -589,7 +589,7 @@ func (t *Task) InsertWithWalletSettlement(ctx context.Context, prepaid, tokenRes
 	tokenID := t.PrivateData.TokenId
 	tokenDelta := t.Quota - tokenReserved
 	err := walletTransaction(DB.WithContext(ctx), func(tx *gorm.DB) error {
-		credit, err := settleWalletQuotaTx(tx, t.UserId, prepaid, t.Quota, false)
+		credit, err := settleWalletQuotaTx(tx, t.UserId, prepaid, t.Quota, false, t.CustomerBillUsage())
 		if err != nil {
 			return err
 		}
@@ -616,17 +616,18 @@ func (t *Task) InsertWithWalletSettlement(ctx context.Context, prepaid, tokenRes
 
 // refundTaskWallet claims the existing task quota and reverses its charge
 // together. A stale poller has no claim and must skip its token, usage and log.
-func refundTaskWallet(row any, rowID int64, userID, quota, refund, credit int, saveCredit func(*gorm.DB, int) error) (won bool, reduced int, err error) {
+func refundTaskWallet(row any, rowID int64, userID, quota, refund, credit int, saveCredit func(*gorm.DB, int) error, usage CustomerBillUsage) (won bool, reduced int, err error) {
 	if refund <= 0 || refund > quota {
 		return false, 0, errors.New("invalid task refund amount")
 	}
+	var walletAdded int
 	err = DB.Transaction(func(tx *gorm.DB) error {
 		claim := tx.Model(row).Where("id = ? AND user_id = ? AND quota = ?", rowID, userID, quota).UpdateColumn("quota", quota-refund)
 		if claim.Error != nil || claim.RowsAffected == 0 {
 			return claim.Error
 		}
 		var err error
-		reduced, err = refundWalletCreditTx(tx, userID, refund, credit)
+		reduced, walletAdded, err = refundWalletCreditTx(tx, userID, refund, credit, usage)
 		if err != nil {
 			return err
 		}
@@ -641,7 +642,7 @@ func refundTaskWallet(row any, rowID int64, userID, quota, refund, credit int, s
 	if err != nil || !won {
 		return false, 0, err
 	}
-	syncWalletQuotaCache(userID, refund-reduced, "task refund")
+	syncWalletQuotaCache(userID, walletAdded, "task refund")
 	return true, reduced, nil
 }
 
@@ -651,7 +652,7 @@ func (t *Task) RefundWalletQuota(refund int) (bool, int, error) {
 		data := t.PrivateData
 		data.CreditConsumed = remaining
 		return tx.Model(row).Update("private_data", data).Error
-	})
+	}, t.CustomerBillAdjustment("refund", t.Quota))
 	if won {
 		t.Quota -= refund
 		t.PrivateData.CreditConsumed -= reduced
@@ -667,14 +668,15 @@ func (t *Task) FailAndRefund(ctx context.Context, from TaskStatus, subscriptionI
 	next.PrivateData.CreditConsumed = 0
 	won, credit, err = refundTerminalTask(ctx, t.UserId, t.Quota, t.PrivateData.CreditConsumed, t.PrivateData.TokenId, subscriptionID, func(tx *gorm.DB) (bool, error) {
 		return next.updateWithStatus(tx.Where("quota = ?", t.Quota), from)
-	})
+	}, t.CustomerBillAdjustment("refund", t.Quota))
 	if won {
 		*t = next
 	}
 	return won, credit, err
 }
 
-func refundTerminalTask(ctx context.Context, userID, quota, creditUsed, tokenID, subscriptionID int, transition func(*gorm.DB) (bool, error)) (won bool, credit int, err error) {
+func refundTerminalTask(ctx context.Context, userID, quota, creditUsed, tokenID, subscriptionID int, transition func(*gorm.DB) (bool, error), usage CustomerBillUsage) (won bool, credit int, err error) {
+	var walletAdded int
 	err = DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		updated, err := transition(tx)
 		if err != nil || !updated {
@@ -683,7 +685,7 @@ func refundTerminalTask(ctx context.Context, userID, quota, creditUsed, tokenID,
 		if subscriptionID > 0 {
 			err = postConsumeUserSubscriptionDeltaTx(tx, subscriptionID, -int64(quota))
 		} else {
-			credit, err = refundWalletCreditTx(tx, userID, quota, creditUsed)
+			credit, walletAdded, err = refundWalletCreditTx(tx, userID, quota, creditUsed, usage)
 		}
 		if err != nil {
 			return err
@@ -700,7 +702,7 @@ func refundTerminalTask(ctx context.Context, userID, quota, creditUsed, tokenID,
 		return false, 0, err
 	}
 	if subscriptionID == 0 {
-		syncWalletQuotaCache(userID, quota-credit, "task refund")
+		syncWalletQuotaCache(userID, walletAdded, "task refund")
 	}
 	if common.RedisEnabled && tokenID > 0 {
 		if token, err := GetTokenById(tokenID); err == nil {

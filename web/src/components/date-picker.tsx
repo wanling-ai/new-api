@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { Calendar as CalendarIcon } from 'lucide-react'
+import { useState, type ComponentProps } from 'react'
 import { enUS, fr, ja, ru, vi, zhCN, zhTW } from 'react-day-picker/locale'
 import { useTranslation } from 'react-i18next'
 
@@ -28,6 +29,7 @@ import {
   PopoverTrigger,
 } from '@/components/ui/popover'
 import dayjs from '@/lib/dayjs'
+import { cn } from '@/lib/utils'
 
 const calendarLocales = {
   en: enUS,
@@ -43,25 +45,49 @@ type DatePickerProps = {
   selected: Date | undefined
   onSelect: (date: Date | undefined) => void
   placeholder?: string
+  closeOnSelect?: boolean
+  triggerProps?: Pick<
+    ComponentProps<typeof Button>,
+    'id' | 'disabled' | 'aria-invalid' | 'className'
+  >
+  calendarProps?: Pick<
+    ComponentProps<typeof Calendar>,
+    | 'disabled'
+    | 'defaultMonth'
+    | 'startMonth'
+    | 'endMonth'
+    | 'modifiers'
+    | 'modifiersClassNames'
+    | 'today'
+  >
 }
 
 export function DatePicker({
   selected,
   onSelect,
   placeholder,
+  closeOnSelect,
+  triggerProps,
+  calendarProps,
 }: DatePickerProps) {
   const { t, i18n } = useTranslation()
+  const [open, setOpen] = useState(false)
   const placeholderText = placeholder ?? t('Pick a date')
   const calendarLocale =
     calendarLocales[i18n.language as keyof typeof calendarLocales] ?? enUS
   return (
-    <Popover>
+    <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger
         render={
           <Button
+            {...triggerProps}
+            type='button'
             variant='outline'
             data-empty={!selected}
-            className='data-[empty=true]:text-muted-foreground w-[240px] justify-start text-start font-normal'
+            className={cn(
+              'data-[empty=true]:text-muted-foreground w-[240px] justify-start text-start font-normal',
+              triggerProps?.className
+            )}
           />
         }
       >
@@ -77,11 +103,15 @@ export function DatePicker({
           mode='single'
           captionLayout='dropdown'
           selected={selected}
-          onSelect={onSelect}
+          onSelect={(date) => {
+            onSelect(date)
+            if (date && closeOnSelect) setOpen(false)
+          }}
           locale={calendarLocale}
           disabled={(date: Date) =>
             date > new Date() || date < new Date('1900-01-01')
           }
+          {...calendarProps}
         />
       </PopoverContent>
     </Popover>

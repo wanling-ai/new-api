@@ -1,6 +1,7 @@
 package model
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"net/url"
@@ -322,6 +323,25 @@ func is64BitIntegerType(dbType common.DatabaseType, dataType string) bool {
 	}
 }
 
+// CheckCustomerBillingSchema ensures a replica can serve wallet and task requests
+// after the master has applied the customer billing migrations.
+func CheckCustomerBillingSchema(db *gorm.DB) error {
+	migrator := db.Migrator()
+	if !migrator.HasColumn(&User{}, "CustomerBillingStartedAt") ||
+		!migrator.HasColumn(&Midjourney{}, "CustomerBillLocalReference") ||
+		!migrator.HasColumn(&CustomerBillEvent{}, "OpeningFundEntryID") ||
+		!migrator.HasColumn(&CustomerBillEvent{}, "CashRemainderFen") ||
+		!migrator.HasColumn(&CustomerBill{}, "RepaidAtIssueCNY") ||
+		!migrator.HasColumn(&CustomerBillAllocation{}, "AppliedFen") ||
+		!migrator.HasColumn(&CustomerBillAllocation{}, "ReceiptQuota") ||
+		!migrator.HasColumn(&CustomerBillAllocation{}, "ReturnedQuota") ||
+		!migrator.HasColumn(&CustomerBillAllocation{}, "ReceiptFen") ||
+		!migrator.HasColumn(&CustomerBillAllocation{}, "ReturnedFen") {
+		return errors.New("customer billing schema is missing; complete the master node migration before starting this node")
+	}
+	return nil
+}
+
 func migrateDB() error {
 	if err := migrateTokenKeyUniqueness(DB); err != nil {
 		return err
@@ -355,6 +375,9 @@ func migrateDB() error {
 		&Midjourney{},
 		&TopUp{},
 		&FundEntry{},
+		&CustomerBill{},
+		&CustomerBillEvent{},
+		&CustomerBillAllocation{},
 		&QuotaData{},
 		&Task{},
 		&TaskPlugin{},

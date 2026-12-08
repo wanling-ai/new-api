@@ -103,12 +103,7 @@ export function UserQuotaDialog(props: UserQuotaDialogProps) {
     switch (mode) {
       case 'prepay':
         return credit?.credit_used && credit.credit_used > 0
-          ? t(
-              'This payment goes toward outstanding credit first ({{amount}}).',
-              {
-                amount: formatQuota(credit.credit_used),
-              }
-            )
+          ? t('This payment goes toward outstanding credit first.')
           : `${t('Current quota')} ${formatQuota(current)}`
       case 'credit_grant':
         return `${t('Credit limit')}: ${formatQuota(credit?.credit_limit ?? 0)} · ${t('Outstanding credit')}: ${formatQuota(credit?.credit_used ?? 0)}`

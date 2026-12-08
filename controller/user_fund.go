@@ -30,7 +30,7 @@ func handleFundOperation(c *gin.Context, user *model.User, req ManageRequest) {
 		fundRemark = string(runes[:min(len(runes), 255)])
 	}
 
-	repaid, err := model.RecordAdminCashPrepay(model.FundEntry{
+	result, err := model.RecordAdminCashPayment(model.FundEntry{
 		UserId: user.Id, QuotaDelta: int64(req.Value), CashFen: req.CashFen,
 		RefId: ref, OperatorId: c.GetInt("id"), Remark: fundRemark,
 	}, c.GetInt("role"))
@@ -47,7 +47,7 @@ func handleFundOperation(c *gin.Context, user *model.User, req ManageRequest) {
 		return
 	}
 
-	wallet := req.Value - int(repaid)
+	repaid, wallet := int(result.CreditRepaid), int(result.WalletAdded)
 	recordManageAuditFor(c, user.Id, "user.manage", map[string]any{
 		"action": "fund_op", "op": req.Op, "username": user.Username, "id": user.Id,
 		"value": req.Value, "cash_fen": req.CashFen, "ref": ref,

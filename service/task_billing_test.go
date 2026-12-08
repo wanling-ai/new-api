@@ -59,6 +59,9 @@ func TestMain(m *testing.M) {
 		&model.Midjourney{},
 		&model.TopUp{},
 		&model.FundEntry{},
+		&model.CustomerBill{},
+		&model.CustomerBillEvent{},
+		&model.CustomerBillAllocation{},
 		&model.UserSubscription{},
 		&model.SystemTask{},
 		&model.SystemTaskLock{},
@@ -76,6 +79,9 @@ func TestMain(m *testing.M) {
 func truncate(t *testing.T) {
 	t.Helper()
 	t.Cleanup(func() {
+		model.DB.Exec("DELETE FROM customer_bill_allocations")
+		model.DB.Exec("DELETE FROM customer_bill_events")
+		model.DB.Exec("DELETE FROM customer_bills")
 		model.DB.Exec("DELETE FROM tasks")
 		model.DB.Exec("DELETE FROM users")
 		model.DB.Exec("DELETE FROM tokens")

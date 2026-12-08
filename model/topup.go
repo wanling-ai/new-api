@@ -211,16 +211,16 @@ func (order *TopUp) complete(tx *gorm.DB, updates map[string]any) (quota, repaid
 		}
 		cashFen = fen.Int64()
 	}
-	settled, err := ApplyCashInflowTx(tx, FundEntry{
+	result, err := applyCashInflowTx(tx, FundEntry{
 		UserId: order.UserId, QuotaDelta: int64(quota), CashFen: cashFen,
 		Source: FundSourceOnlinePay, RefType: FundRefTopUp, RefId: order.TradeNo, Remark: order.PaymentMethod,
-	}, updates)
+	}, updates, nil)
 	if err != nil {
 		return 0, 0, err
 	}
 	order.CompleteTime = common.GetTimestamp()
 	order.Status = common.TopUpStatusSuccess
-	return quota, int(settled), tx.Save(order).Error
+	return int(result.CreditRepaid + result.WalletAdded), int(result.CreditRepaid), tx.Save(order).Error
 }
 
 func topUpCreditMessage(message *common.Message, quota, repaid int) *common.Message {
@@ -525,7 +525,7 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 	}
 
 	// 事务外记录日志，避免阻塞
-	if quotaToAdd == 0 {
+	if userId == 0 {
 		return nil
 	}
 	syncWalletQuotaCache(userId, quotaToAdd-repaid, common.LogText("manual topup"))

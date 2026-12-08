@@ -42,28 +42,41 @@ func SetUserCreditLimit(id, limit int) error {
 			return err
 		}
 		var row User
-		if err := lockForUpdate(user).Select("quota", "credit_limit", "credit_used").Take(&row).Error; err != nil {
+		if err := lockForUpdate(user).Select("id", "quota", "credit_limit", "credit_used", "customer_billing_started_at").Take(&row).Error; err != nil {
 			return err
 		}
 		if limit < row.CreditUsed || limit-row.CreditUsed < max(0, -row.Quota) {
 			return ErrCreditLimitBelowUsed
 		}
-		if row.CreditLimit == limit {
-			return nil
+		if row.CreditLimit != limit {
+			if err := user.Update("credit_limit", limit).Error; err != nil {
+				return err
+			}
+			row.CreditLimit = limit
 		}
-		return user.Update("credit_limit", limit).Error
+		return startCustomerBillingOnCredit(tx, &row, common.GetTimestamp())
 	})
 }
 
 // SettleWalletQuota applies the difference from the SQL precharge and
 // converts overdraft to credit within the account's remaining limit.
-func SettleWalletQuota(id, prepaid, actual int) (credit int, err error) {
+func SettleWalletQuota(id, prepaid, actual int, usage ...CustomerBillUsage) (credit int, err error) {
 	if prepaid == 0 && actual == 0 {
-		return 0, nil
+		if len(usage) == 0 {
+			return 0, nil
+		}
+		// A free request only needs a write transaction if it will be included in a bill.
+		var user User
+		if err := DB.Select("customer_billing_started_at", "credit_limit").Where("id = ?", id).Limit(1).Find(&user).Error; err != nil {
+			return 0, err
+		}
+		if user.CustomerBillingStartedAt == 0 && user.CreditLimit <= 0 {
+			return 0, nil
+		}
 	}
 	err = walletTransaction(DB, func(tx *gorm.DB) error {
 		var err error
-		credit, err = settleWalletQuotaTx(tx, id, prepaid, actual, false)
+		credit, err = settleWalletQuotaTx(tx, id, prepaid, actual, false, usage...)
 		return err
 	})
 	if err != nil {
@@ -91,7 +104,7 @@ func walletTransaction(db *gorm.DB, apply func(*gorm.DB) error) error {
 
 // settleWalletQuotaTx applies the fork's bounded overdraft settlement in
 // the same transaction as the final wallet debit or refund.
-func settleWalletQuotaTx(tx *gorm.DB, id, prepaid, actual int, requireAvailable bool) (int, error) {
+func settleWalletQuotaTx(tx *gorm.DB, id, prepaid, actual int, requireAvailable bool, usage ...CustomerBillUsage) (int, error) {
 	if prepaid < 0 || actual < 0 {
 		return 0, errors.New("invalid wallet settlement amount")
 	}
@@ -100,7 +113,7 @@ func settleWalletQuotaTx(tx *gorm.DB, id, prepaid, actual int, requireAvailable 
 		return 0, err
 	}
 	var row User
-	if err := lockForUpdate(user).Select("quota", "credit_limit", "credit_used").Take(&row).Error; err != nil {
+	if err := lockForUpdate(user).Select("id", "quota", "credit_limit", "credit_used", "customer_billing_started_at").Take(&row).Error; err != nil {
 		return 0, err
 	}
 	delta := actual - prepaid
@@ -117,6 +130,18 @@ func settleWalletQuotaTx(tx *gorm.DB, id, prepaid, actual int, requireAvailable 
 	credit := min(actual, max(0, -quota-pending), max(0, row.CreditLimit-row.CreditUsed-pending))
 	if quota+credit > common.MaxWalletQuota || quota+credit < -common.MaxWalletQuota {
 		return 0, ErrWalletQuotaLimitExceeded
+	}
+	if (row.CustomerBillingStartedAt > 0 || row.CreditLimit > 0) && (actual > 0 || len(usage) > 0) {
+		if err := startCustomerBillingOnCredit(tx, &row, common.GetTimestamp()); err != nil {
+			return 0, err
+		}
+		var fact CustomerBillUsage
+		if len(usage) > 0 {
+			fact = usage[0]
+		}
+		if err := recordCustomerBillCharge(tx, id, actual, credit, fact); err != nil {
+			return 0, err
+		}
 	}
 	if delta == 0 && credit == 0 {
 		return 0, nil
@@ -136,19 +161,23 @@ func ChargeLegacyWalletForced(id, amount int) (int, error) {
 	return chargeLegacyWallet(id, amount, false)
 }
 
+func ChargeLegacyWalletWithUsage(id, amount int, usage CustomerBillUsage) (int, error) {
+	return chargeLegacyWallet(id, amount, false, usage)
+}
+
 func GetLegacyWalletAvailableQuota(id int) (int64, error) {
 	available, _, err := GetUserBillingBalance(id)
 	return int64(available), err
 }
 
-func chargeLegacyWallet(id, amount int, requireAvailable bool) (int, error) {
+func chargeLegacyWallet(id, amount int, requireAvailable bool, usage ...CustomerBillUsage) (int, error) {
 	if amount <= 0 {
 		return 0, nil
 	}
 	var credit int
 	err := walletTransaction(DB, func(tx *gorm.DB) error {
 		var err error
-		credit, err = settleWalletQuotaTx(tx, id, 0, amount, requireAvailable)
+		credit, err = settleWalletQuotaTx(tx, id, 0, amount, requireAvailable, usage...)
 		return err
 	})
 	if err != nil {
@@ -171,6 +200,9 @@ func creditUserForUpdate(tx *gorm.DB, id int) (*gorm.DB, error) {
 
 // Refunds cancel debt. Unlike repayments, they never increase credit_settled.
 func reduceUserCreditUsedTx(tx *gorm.DB, id int, amount int64) (int64, error) {
+	if amount <= 0 {
+		return 0, nil
+	}
 	user, err := creditUserForUpdate(tx, id)
 	if err != nil {
 		return 0, err
@@ -190,39 +222,78 @@ func reduceUserCreditUsedTx(tx *gorm.DB, id int, amount int64) (int64, error) {
 // RefundWalletCredit restores the paid portion to cash when a top-up has
 // already cleared some or all of the charge's outstanding debt.
 func RefundWalletCredit(id, refund, creditConsumed int) (int, error) {
+	return refundWalletCredit(id, refund, creditConsumed)
+}
+
+func RefundWalletCreditWithUsage(id, refund, creditConsumed int, usage CustomerBillUsage) (int, error) {
+	return refundWalletCredit(id, refund, creditConsumed, usage)
+}
+
+func refundWalletCredit(id, refund, creditConsumed int, usage ...CustomerBillUsage) (int, error) {
 	if refund <= 0 {
 		return 0, nil
 	}
-	if creditConsumed <= 0 {
+	if creditConsumed <= 0 && len(usage) == 0 {
 		return 0, IncreaseUserQuota(id, refund, true)
 	}
-	var reduced int
+	var reduced, walletAdded int
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		var err error
-		reduced, err = refundWalletCreditTx(tx, id, refund, creditConsumed)
+		reduced, walletAdded, err = refundWalletCreditTx(tx, id, refund, creditConsumed, usage...)
 		return err
 	})
 	if err != nil {
 		return 0, err
 	}
-	syncWalletQuotaCache(id, refund-reduced, "wallet refund")
+	syncWalletQuotaCache(id, walletAdded, "wallet refund")
 	return reduced, nil
 }
 
-func refundWalletCreditTx(tx *gorm.DB, id, refund, creditConsumed int) (int, error) {
-	reduced, err := reduceUserCreditUsedTx(tx, id, int64(min(refund, max(0, creditConsumed))))
-	if err != nil {
-		return 0, err
+func refundWalletCreditTx(tx *gorm.DB, id, refund, creditConsumed int, usage ...CustomerBillUsage) (int, int, error) {
+	limit := int64(min(refund, max(0, creditConsumed)))
+	var walletAdjustment int64
+	trackBill := false
+	if len(usage) > 0 {
+		userQuery, err := creditUserForUpdate(tx, id)
+		if err != nil {
+			return 0, 0, err
+		}
+		var user User
+		if err := lockForUpdate(userQuery).Select("id", "credit_used", "customer_billing_started_at").Take(&user).Error; err != nil {
+			return 0, 0, err
+		}
+		trackBill = user.CustomerBillingStartedAt > 0
+		if trackBill {
+			if limit > 0 {
+				if _, err := reconcileCustomerBillPayments(tx, user); err != nil {
+					return 0, 0, err
+				}
+			}
+			limit, walletAdjustment, err = recordCustomerBillRefund(tx, id, refund, creditConsumed, usage[0])
+			if err != nil {
+				return 0, 0, err
+			}
+		}
 	}
-	cash := refund - int(reduced)
+	reduced, err := reduceUserCreditUsedTx(tx, id, limit)
+	if err != nil {
+		return 0, 0, err
+	}
+	if trackBill && reduced != limit {
+		return 0, 0, ErrCustomerBillBalance
+	}
+	cash := int64(refund) - reduced + walletAdjustment
+	if cash < 0 || cash > common.MaxWalletQuota {
+		return 0, 0, ErrWalletQuotaLimitExceeded
+	}
 	if cash > 0 {
 		r := tx.Model(&User{}).Where("id = ? AND quota <= ?", id, common.MaxWalletQuota-cash).Update("quota", gorm.Expr("quota + ?", cash))
 		if r.Error != nil {
-			return 0, r.Error
+			return 0, 0, r.Error
 		}
 		if r.RowsAffected != 1 {
-			return 0, ErrWalletQuotaLimitExceeded
+			return 0, 0, ErrWalletQuotaLimitExceeded
 		}
 	}
-	return int(reduced), nil
+	return int(reduced), int(cash), nil
 }

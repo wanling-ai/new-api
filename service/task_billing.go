@@ -153,12 +153,15 @@ func taskAdjustFunding(task *model.Task, delta int) (changed bool, credit int, e
 	if taskIsSubscription(task) {
 		err = model.PostConsumeUserSubscriptionDelta(task.PrivateData.SubscriptionId, int64(delta))
 	} else if delta > 0 {
-		credit, err = model.ChargeLegacyWalletForced(task.UserId, delta)
+		if task.ID > 0 {
+			return task.ChargeWalletAdjustment(delta)
+		}
+		credit, err = model.ChargeLegacyWalletWithUsage(task.UserId, delta, task.CustomerBillAdjustment("charge", task.Quota))
 		task.PrivateData.CreditConsumed += credit
 	} else if task.ID > 0 {
 		return task.RefundWalletQuota(-delta)
 	} else {
-		credit, err = model.RefundWalletCredit(task.UserId, -delta, task.PrivateData.CreditConsumed)
+		credit, err = model.RefundWalletCreditWithUsage(task.UserId, -delta, task.PrivateData.CreditConsumed, task.CustomerBillAdjustment("refund", task.Quota))
 		task.PrivateData.CreditConsumed -= credit
 	}
 	return err == nil, credit, err

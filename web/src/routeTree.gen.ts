@@ -36,6 +36,7 @@ import { Route as SetupIndexRouteImport } from './routes/setup/index'
 import { Route as authUserResetRouteImport } from './routes/(auth)/user/reset'
 import { Route as AuthenticatedChannelsIndexRouteImport } from './routes/_authenticated/channels/index'
 import { Route as AuthenticatedChatChatIdRouteImport } from './routes/_authenticated/chat/$chatId'
+import { Route as AuthenticatedCustomerBillsIndexRouteImport } from './routes/_authenticated/customer-bills/index'
 import { Route as AuthenticatedDashboardIndexRouteImport } from './routes/_authenticated/dashboard/index'
 import { Route as AuthenticatedDashboardSectionRouteImport } from './routes/_authenticated/dashboard/$section'
 import { Route as AuthenticatedErrorsErrorRouteImport } from './routes/_authenticated/errors/$error'
@@ -73,7 +74,11 @@ import { Route as AuthenticatedSystemSettingsSecurityIndexRouteImport } from './
 import { Route as AuthenticatedSystemSettingsSecuritySectionRouteImport } from './routes/_authenticated/system-settings/security/$section'
 import { Route as AuthenticatedSystemSettingsSiteIndexRouteImport } from './routes/_authenticated/system-settings/site/index'
 import { Route as AuthenticatedSystemSettingsSiteSectionRouteImport } from './routes/_authenticated/system-settings/site/$section'
+import { Route as AuthenticatedUsersUserIdBillsRouteRouteImport } from './routes/_authenticated/users/$userId/bills/route'
 import { Route as AuthenticatedOauthPluginKeyCallbackRouteImport } from './routes/_authenticated/oauth/plugin/$key/callback'
+import { Route as AuthenticatedUsersUserIdBillsIndexRouteImport } from './routes/_authenticated/users/$userId/bills/index'
+import { Route as AuthenticatedUsersUserIdBillsBillIdRouteImport } from './routes/_authenticated/users/$userId/bills/$billId'
+import { Route as AuthenticatedUsersUserIdBillsNewRouteImport } from './routes/_authenticated/users/$userId/bills/new'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -210,6 +215,12 @@ const AuthenticatedChatChatIdRoute = AuthenticatedChatChatIdRouteImport.update({
   path: '/chat/$chatId',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
+const AuthenticatedCustomerBillsIndexRoute =
+  AuthenticatedCustomerBillsIndexRouteImport.update({
+    id: '/customer-bills/',
+    path: '/customer-bills/',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
 const AuthenticatedDashboardIndexRoute =
   AuthenticatedDashboardIndexRouteImport.update({
     id: '/dashboard/',
@@ -429,11 +440,35 @@ const AuthenticatedSystemSettingsSiteSectionRoute =
     path: '/site/$section',
     getParentRoute: () => AuthenticatedSystemSettingsRouteRoute,
   } as any)
+const AuthenticatedUsersUserIdBillsRouteRoute =
+  AuthenticatedUsersUserIdBillsRouteRouteImport.update({
+    id: '/users/$userId/bills',
+    path: '/users/$userId/bills',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
 const AuthenticatedOauthPluginKeyCallbackRoute =
   AuthenticatedOauthPluginKeyCallbackRouteImport.update({
     id: '/oauth/plugin/$key/callback',
     path: '/oauth/plugin/$key/callback',
     getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedUsersUserIdBillsIndexRoute =
+  AuthenticatedUsersUserIdBillsIndexRouteImport.update({
+    id: '/',
+    path: '/',
+    getParentRoute: () => AuthenticatedUsersUserIdBillsRouteRoute,
+  } as any)
+const AuthenticatedUsersUserIdBillsBillIdRoute =
+  AuthenticatedUsersUserIdBillsBillIdRouteImport.update({
+    id: '/$billId',
+    path: '/$billId',
+    getParentRoute: () => AuthenticatedUsersUserIdBillsRouteRoute,
+  } as any)
+const AuthenticatedUsersUserIdBillsNewRoute =
+  AuthenticatedUsersUserIdBillsNewRouteImport.update({
+    id: '/new',
+    path: '/new',
+    getParentRoute: () => AuthenticatedUsersUserIdBillsRouteRoute,
   } as any)
 
 export interface FileRoutesByFullPath {
@@ -467,6 +502,7 @@ export interface FileRoutesByFullPath {
   '/usage-logs/$section': typeof AuthenticatedUsageLogsSectionRoute
   '/usage-logs/audit': typeof AuthenticatedUsageLogsAuditRoute
   '/channels/': typeof AuthenticatedChannelsIndexRoute
+  '/customer-bills/': typeof AuthenticatedCustomerBillsIndexRoute
   '/dashboard/': typeof AuthenticatedDashboardIndexRoute
   '/keys/': typeof AuthenticatedKeysIndexRoute
   '/models/': typeof AuthenticatedModelsIndexRoute
@@ -483,6 +519,7 @@ export interface FileRoutesByFullPath {
   '/users/': typeof AuthenticatedUsersIndexRoute
   '/wallet/': typeof AuthenticatedWalletIndexRoute
   '/pricing/$modelId/': typeof PricingModelIdIndexRoute
+  '/users/$userId/bills': typeof AuthenticatedUsersUserIdBillsRouteRouteWithChildren
   '/system-settings/auth/$section': typeof AuthenticatedSystemSettingsAuthSectionRoute
   '/system-settings/billing/$section': typeof AuthenticatedSystemSettingsBillingSectionRoute
   '/system-settings/content/$section': typeof AuthenticatedSystemSettingsContentSectionRoute
@@ -500,6 +537,9 @@ export interface FileRoutesByFullPath {
   '/system-settings/security/': typeof AuthenticatedSystemSettingsSecurityIndexRoute
   '/system-settings/site/': typeof AuthenticatedSystemSettingsSiteIndexRoute
   '/oauth/plugin/$key/callback': typeof AuthenticatedOauthPluginKeyCallbackRoute
+  '/users/$userId/bills/$billId': typeof AuthenticatedUsersUserIdBillsBillIdRoute
+  '/users/$userId/bills/new': typeof AuthenticatedUsersUserIdBillsNewRoute
+  '/users/$userId/bills/': typeof AuthenticatedUsersUserIdBillsIndexRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
@@ -531,6 +571,7 @@ export interface FileRoutesByTo {
   '/usage-logs/$section': typeof AuthenticatedUsageLogsSectionRoute
   '/usage-logs/audit': typeof AuthenticatedUsageLogsAuditRoute
   '/channels': typeof AuthenticatedChannelsIndexRoute
+  '/customer-bills': typeof AuthenticatedCustomerBillsIndexRoute
   '/dashboard': typeof AuthenticatedDashboardIndexRoute
   '/keys': typeof AuthenticatedKeysIndexRoute
   '/models': typeof AuthenticatedModelsIndexRoute
@@ -564,6 +605,9 @@ export interface FileRoutesByTo {
   '/system-settings/security': typeof AuthenticatedSystemSettingsSecurityIndexRoute
   '/system-settings/site': typeof AuthenticatedSystemSettingsSiteIndexRoute
   '/oauth/plugin/$key/callback': typeof AuthenticatedOauthPluginKeyCallbackRoute
+  '/users/$userId/bills/$billId': typeof AuthenticatedUsersUserIdBillsBillIdRoute
+  '/users/$userId/bills/new': typeof AuthenticatedUsersUserIdBillsNewRoute
+  '/users/$userId/bills': typeof AuthenticatedUsersUserIdBillsIndexRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -599,6 +643,7 @@ export interface FileRoutesById {
   '/_authenticated/usage-logs/$section': typeof AuthenticatedUsageLogsSectionRoute
   '/_authenticated/usage-logs/audit': typeof AuthenticatedUsageLogsAuditRoute
   '/_authenticated/channels/': typeof AuthenticatedChannelsIndexRoute
+  '/_authenticated/customer-bills/': typeof AuthenticatedCustomerBillsIndexRoute
   '/_authenticated/dashboard/': typeof AuthenticatedDashboardIndexRoute
   '/_authenticated/keys/': typeof AuthenticatedKeysIndexRoute
   '/_authenticated/models/': typeof AuthenticatedModelsIndexRoute
@@ -615,6 +660,7 @@ export interface FileRoutesById {
   '/_authenticated/users/': typeof AuthenticatedUsersIndexRoute
   '/_authenticated/wallet/': typeof AuthenticatedWalletIndexRoute
   '/pricing/$modelId/': typeof PricingModelIdIndexRoute
+  '/_authenticated/users/$userId/bills': typeof AuthenticatedUsersUserIdBillsRouteRouteWithChildren
   '/_authenticated/system-settings/auth/$section': typeof AuthenticatedSystemSettingsAuthSectionRoute
   '/_authenticated/system-settings/billing/$section': typeof AuthenticatedSystemSettingsBillingSectionRoute
   '/_authenticated/system-settings/content/$section': typeof AuthenticatedSystemSettingsContentSectionRoute
@@ -632,6 +678,9 @@ export interface FileRoutesById {
   '/_authenticated/system-settings/security/': typeof AuthenticatedSystemSettingsSecurityIndexRoute
   '/_authenticated/system-settings/site/': typeof AuthenticatedSystemSettingsSiteIndexRoute
   '/_authenticated/oauth/plugin/$key/callback': typeof AuthenticatedOauthPluginKeyCallbackRoute
+  '/_authenticated/users/$userId/bills/$billId': typeof AuthenticatedUsersUserIdBillsBillIdRoute
+  '/_authenticated/users/$userId/bills/new': typeof AuthenticatedUsersUserIdBillsNewRoute
+  '/_authenticated/users/$userId/bills/': typeof AuthenticatedUsersUserIdBillsIndexRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -666,6 +715,7 @@ export interface FileRouteTypes {
     | '/usage-logs/$section'
     | '/usage-logs/audit'
     | '/channels/'
+    | '/customer-bills/'
     | '/dashboard/'
     | '/keys/'
     | '/models/'
@@ -682,6 +732,7 @@ export interface FileRouteTypes {
     | '/users/'
     | '/wallet/'
     | '/pricing/$modelId/'
+    | '/users/$userId/bills'
     | '/system-settings/auth/$section'
     | '/system-settings/billing/$section'
     | '/system-settings/content/$section'
@@ -699,6 +750,9 @@ export interface FileRouteTypes {
     | '/system-settings/security/'
     | '/system-settings/site/'
     | '/oauth/plugin/$key/callback'
+    | '/users/$userId/bills/$billId'
+    | '/users/$userId/bills/new'
+    | '/users/$userId/bills/'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
@@ -730,6 +784,7 @@ export interface FileRouteTypes {
     | '/usage-logs/$section'
     | '/usage-logs/audit'
     | '/channels'
+    | '/customer-bills'
     | '/dashboard'
     | '/keys'
     | '/models'
@@ -763,6 +818,9 @@ export interface FileRouteTypes {
     | '/system-settings/security'
     | '/system-settings/site'
     | '/oauth/plugin/$key/callback'
+    | '/users/$userId/bills/$billId'
+    | '/users/$userId/bills/new'
+    | '/users/$userId/bills'
   id:
     | '__root__'
     | '/'
@@ -797,6 +855,7 @@ export interface FileRouteTypes {
     | '/_authenticated/usage-logs/$section'
     | '/_authenticated/usage-logs/audit'
     | '/_authenticated/channels/'
+    | '/_authenticated/customer-bills/'
     | '/_authenticated/dashboard/'
     | '/_authenticated/keys/'
     | '/_authenticated/models/'
@@ -813,6 +872,7 @@ export interface FileRouteTypes {
     | '/_authenticated/users/'
     | '/_authenticated/wallet/'
     | '/pricing/$modelId/'
+    | '/_authenticated/users/$userId/bills'
     | '/_authenticated/system-settings/auth/$section'
     | '/_authenticated/system-settings/billing/$section'
     | '/_authenticated/system-settings/content/$section'
@@ -830,6 +890,9 @@ export interface FileRouteTypes {
     | '/_authenticated/system-settings/security/'
     | '/_authenticated/system-settings/site/'
     | '/_authenticated/oauth/plugin/$key/callback'
+    | '/_authenticated/users/$userId/bills/$billId'
+    | '/_authenticated/users/$userId/bills/new'
+    | '/_authenticated/users/$userId/bills/'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -1040,6 +1103,13 @@ declare module '@tanstack/react-router' {
       path: '/chat/$chatId'
       fullPath: '/chat/$chatId'
       preLoaderRoute: typeof AuthenticatedChatChatIdRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/customer-bills/': {
+      id: '/_authenticated/customer-bills/'
+      path: '/customer-bills'
+      fullPath: '/customer-bills/'
+      preLoaderRoute: typeof AuthenticatedCustomerBillsIndexRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
     '/_authenticated/dashboard/': {
@@ -1301,12 +1371,40 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedSystemSettingsSiteSectionRouteImport
       parentRoute: typeof AuthenticatedSystemSettingsRouteRoute
     }
+    '/_authenticated/users/$userId/bills': {
+      id: '/_authenticated/users/$userId/bills'
+      path: '/users/$userId/bills'
+      fullPath: '/users/$userId/bills'
+      preLoaderRoute: typeof AuthenticatedUsersUserIdBillsRouteRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
     '/_authenticated/oauth/plugin/$key/callback': {
       id: '/_authenticated/oauth/plugin/$key/callback'
       path: '/oauth/plugin/$key/callback'
       fullPath: '/oauth/plugin/$key/callback'
       preLoaderRoute: typeof AuthenticatedOauthPluginKeyCallbackRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/users/$userId/bills/': {
+      id: '/_authenticated/users/$userId/bills/'
+      path: '/'
+      fullPath: '/users/$userId/bills/'
+      preLoaderRoute: typeof AuthenticatedUsersUserIdBillsIndexRouteImport
+      parentRoute: typeof AuthenticatedUsersUserIdBillsRouteRoute
+    }
+    '/_authenticated/users/$userId/bills/$billId': {
+      id: '/_authenticated/users/$userId/bills/$billId'
+      path: '/$billId'
+      fullPath: '/users/$userId/bills/$billId'
+      preLoaderRoute: typeof AuthenticatedUsersUserIdBillsBillIdRouteImport
+      parentRoute: typeof AuthenticatedUsersUserIdBillsRouteRoute
+    }
+    '/_authenticated/users/$userId/bills/new': {
+      id: '/_authenticated/users/$userId/bills/new'
+      path: '/new'
+      fullPath: '/users/$userId/bills/new'
+      preLoaderRoute: typeof AuthenticatedUsersUserIdBillsNewRouteImport
+      parentRoute: typeof AuthenticatedUsersUserIdBillsRouteRoute
     }
   }
 }
@@ -1400,6 +1498,27 @@ const AuthenticatedSystemSettingsRouteRouteWithChildren =
     AuthenticatedSystemSettingsRouteRouteChildren,
   )
 
+interface AuthenticatedUsersUserIdBillsRouteRouteChildren {
+  AuthenticatedUsersUserIdBillsBillIdRoute: typeof AuthenticatedUsersUserIdBillsBillIdRoute
+  AuthenticatedUsersUserIdBillsNewRoute: typeof AuthenticatedUsersUserIdBillsNewRoute
+  AuthenticatedUsersUserIdBillsIndexRoute: typeof AuthenticatedUsersUserIdBillsIndexRoute
+}
+
+const AuthenticatedUsersUserIdBillsRouteRouteChildren: AuthenticatedUsersUserIdBillsRouteRouteChildren =
+  {
+    AuthenticatedUsersUserIdBillsBillIdRoute:
+      AuthenticatedUsersUserIdBillsBillIdRoute,
+    AuthenticatedUsersUserIdBillsNewRoute:
+      AuthenticatedUsersUserIdBillsNewRoute,
+    AuthenticatedUsersUserIdBillsIndexRoute:
+      AuthenticatedUsersUserIdBillsIndexRoute,
+  }
+
+const AuthenticatedUsersUserIdBillsRouteRouteWithChildren =
+  AuthenticatedUsersUserIdBillsRouteRoute._addFileChildren(
+    AuthenticatedUsersUserIdBillsRouteRouteChildren,
+  )
+
 interface AuthenticatedRouteRouteChildren {
   AuthenticatedSystemSettingsRouteRoute: typeof AuthenticatedSystemSettingsRouteRouteWithChildren
   AuthenticatedChat2linkRoute: typeof AuthenticatedChat2linkRoute
@@ -1410,6 +1529,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedUsageLogsSectionRoute: typeof AuthenticatedUsageLogsSectionRoute
   AuthenticatedUsageLogsAuditRoute: typeof AuthenticatedUsageLogsAuditRoute
   AuthenticatedChannelsIndexRoute: typeof AuthenticatedChannelsIndexRoute
+  AuthenticatedCustomerBillsIndexRoute: typeof AuthenticatedCustomerBillsIndexRoute
   AuthenticatedDashboardIndexRoute: typeof AuthenticatedDashboardIndexRoute
   AuthenticatedKeysIndexRoute: typeof AuthenticatedKeysIndexRoute
   AuthenticatedModelsIndexRoute: typeof AuthenticatedModelsIndexRoute
@@ -1424,6 +1544,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedUsageLogsIndexRoute: typeof AuthenticatedUsageLogsIndexRoute
   AuthenticatedUsersIndexRoute: typeof AuthenticatedUsersIndexRoute
   AuthenticatedWalletIndexRoute: typeof AuthenticatedWalletIndexRoute
+  AuthenticatedUsersUserIdBillsRouteRoute: typeof AuthenticatedUsersUserIdBillsRouteRouteWithChildren
   AuthenticatedOauthPluginKeyCallbackRoute: typeof AuthenticatedOauthPluginKeyCallbackRoute
 }
 
@@ -1438,6 +1559,7 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedUsageLogsSectionRoute: AuthenticatedUsageLogsSectionRoute,
   AuthenticatedUsageLogsAuditRoute: AuthenticatedUsageLogsAuditRoute,
   AuthenticatedChannelsIndexRoute: AuthenticatedChannelsIndexRoute,
+  AuthenticatedCustomerBillsIndexRoute: AuthenticatedCustomerBillsIndexRoute,
   AuthenticatedDashboardIndexRoute: AuthenticatedDashboardIndexRoute,
   AuthenticatedKeysIndexRoute: AuthenticatedKeysIndexRoute,
   AuthenticatedModelsIndexRoute: AuthenticatedModelsIndexRoute,
@@ -1454,6 +1576,8 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedUsageLogsIndexRoute: AuthenticatedUsageLogsIndexRoute,
   AuthenticatedUsersIndexRoute: AuthenticatedUsersIndexRoute,
   AuthenticatedWalletIndexRoute: AuthenticatedWalletIndexRoute,
+  AuthenticatedUsersUserIdBillsRouteRoute:
+    AuthenticatedUsersUserIdBillsRouteRouteWithChildren,
   AuthenticatedOauthPluginKeyCallbackRoute:
     AuthenticatedOauthPluginKeyCallbackRoute,
 }

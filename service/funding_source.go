@@ -68,7 +68,11 @@ func (w *WalletFunding) reserve(amount int, requireAvailable bool) error {
 }
 
 func (w *WalletFunding) Settle(delta int) error {
-	credit, err := model.SettleWalletQuota(w.userId, w.consumed, w.consumed+delta)
+	return w.settle(delta)
+}
+
+func (w *WalletFunding) settle(delta int, usage ...model.CustomerBillUsage) error {
+	credit, err := model.SettleWalletQuota(w.userId, w.consumed, w.consumed+delta, usage...)
 	if err == nil {
 		w.creditConsumed = credit
 	}

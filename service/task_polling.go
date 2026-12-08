@@ -718,7 +718,7 @@ func commitTerminalTask(ctx context.Context, adaptor TaskPollingAdaptor, task *m
 		}
 		RecalculateTaskQuota(ctx, task, actual, reason, clamp)
 	} else {
-		won, err := task.UpdateWithStatus(from)
+		won, err := task.UpdateWithCustomerBillUsage(from, taskResult)
 		if err != nil || !won {
 			return won, err
 		}

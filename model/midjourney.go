@@ -34,6 +34,8 @@ type Midjourney struct {
 	CreditConsumed   int `json:"-" gorm:"default:0"`
 	TokenId          int `json:"-" gorm:"default:0"`
 	BillingChannelId int `json:"-" gorm:"default:0"`
+	// Older tasks use their provider reference for any existing bill events.
+	CustomerBillLocalReference bool `json:"-"`
 }
 
 // TaskQueryParams 用于包含所有搜索条件的结构体，可以根据需求添加更多字段
@@ -185,7 +187,12 @@ func (midjourney *Midjourney) Update() error {
 // and token debits its failure path is allowed to refund.
 func (t *Midjourney) InsertWithWalletCharge(tokenID int, tokenKey string) error {
 	err := DB.Transaction(func(tx *gorm.DB) error {
-		credit, err := settleWalletQuotaTx(tx, t.UserId, 0, t.Quota, true)
+		t.TokenId, t.CreditConsumed = tokenID, 0
+		t.CustomerBillLocalReference = true
+		if err := tx.Create(t).Error; err != nil {
+			return err
+		}
+		credit, err := settleWalletQuotaTx(tx, t.UserId, 0, t.Quota, true, t.customerBillUsage())
 		if err != nil {
 			return err
 		}
@@ -194,11 +201,15 @@ func (t *Midjourney) InsertWithWalletCharge(tokenID int, tokenKey string) error 
 				return err
 			}
 		}
-		t.CreditConsumed, t.TokenId = credit, tokenID
-		return tx.Create(t).Error
+		t.CreditConsumed = credit
+		if credit == 0 {
+			return nil
+		}
+		return tx.Model(t).UpdateColumn("credit_consumed", credit).Error
 	})
 	if err != nil {
 		t.Id, t.CreditConsumed, t.TokenId = 0, 0, 0
+		t.CustomerBillLocalReference = false
 		return err
 	}
 	syncWalletQuotaCache(t.UserId, t.CreditConsumed-t.Quota, "Midjourney charge")
@@ -214,7 +225,7 @@ func (t *Midjourney) RefundWalletQuota() (bool, int, error) {
 	row := &Midjourney{Id: t.Id}
 	won, reduced, err := refundTaskWallet(row, int64(t.Id), t.UserId, t.Quota, t.Quota, t.CreditConsumed, func(tx *gorm.DB, remaining int) error {
 		return tx.Model(row).Update("credit_consumed", remaining).Error
-	})
+	}, t.customerBillUsage().adjustment("refund", t.Quota))
 	if won {
 		t.Quota = 0
 		t.CreditConsumed -= reduced
@@ -232,11 +243,10 @@ func (midjourney *Midjourney) GetBillingChannelId() int {
 // UpdateWithStatus performs a conditional UPDATE guarded by fromStatus (CAS).
 // Returns (true, nil) if this caller won the update, (false, nil) if
 // another process already moved the task out of fromStatus.
-// UpdateWithStatus performs a conditional UPDATE guarded by fromStatus (CAS).
 // Uses Model().Select("*").Updates() to avoid GORM Save()'s INSERT fallback.
 func (midjourney *Midjourney) UpdateWithStatus(fromStatus string) (bool, error) {
 	result := midjourney.statusUpdate(DB, fromStatus).
-		Select("*").Omit("quota", "credit_consumed", "token_id", "billing_channel_id").
+		Select("*").Omit("quota", "credit_consumed", "token_id", "billing_channel_id", "customer_bill_local_reference").
 		Updates(midjourney)
 	if result.Error != nil {
 		return false, result.Error
@@ -253,9 +263,9 @@ func (t *Midjourney) FailAndRefund(ctx context.Context, from string) (bool, int,
 	next.Quota, next.CreditConsumed = 0, 0
 	won, credit, err := refundTerminalTask(ctx, t.UserId, t.Quota, t.CreditConsumed, t.TokenId, 0, func(tx *gorm.DB) (bool, error) {
 		result := next.statusUpdate(tx, from).Where("quota = ?", t.Quota).
-			Select("*").Omit("token_id", "billing_channel_id").Updates(&next)
+			Select("*").Omit("token_id", "billing_channel_id", "customer_bill_local_reference").Updates(&next)
 		return result.RowsAffected > 0, result.Error
-	})
+	}, t.customerBillUsage().adjustment("refund", t.Quota))
 	if won {
 		*t = next
 	}

@@ -122,6 +122,14 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/user/2fa/stats":                          accessTokenScopeRule("user:read"),
 	"DELETE /api/user/:id/2fa":                         accessTokenScopeRule("user:write"),
 
+	// router/api-router.go: administrator customer billing
+	"GET /api/customer-bills/users/:id/status":          accessTokenSessionRule,
+	"POST /api/customer-bills/users/:id/preview":        accessTokenSessionRule,
+	"GET /api/customer-bills/users/:id/":                accessTokenSessionRule,
+	"POST /api/customer-bills/users/:id/":               accessTokenSessionRule,
+	"GET /api/customer-bills/users/:id/:bill_id":        accessTokenSessionRule,
+	"GET /api/customer-bills/users/:id/:bill_id/export": accessTokenSessionRule,
+
 	// router/api-router.go: /api/subscription
 	"GET /api/subscription/plans":                                    accessTokenScopeRule("wallet:read"),
 	"GET /api/subscription/self":                                     accessTokenScopeRule("wallet:read"),

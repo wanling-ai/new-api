@@ -45,6 +45,7 @@ func TestRenderKeepsModelSummaryOnOnePage(t *testing.T) {
 	require.Contains(t, content, "¥21.00")
 	require.Contains(t, content, "¥153.00")
 	require.Contains(t, content, "待核对")
+	require.Contains(t, strings.Join(strings.Fields(content), " "), "本期已回款 待核对 剩余待付 到期还款日 待核对")
 	require.NotContains(t, content, "¥123.00")
 }
 
@@ -74,19 +75,28 @@ func TestRenderPreservesFractionalModelCharges(t *testing.T) {
 }
 
 func TestRenderShowsOnlyTheRemainingAmountAndDueDateInPaymentBox(t *testing.T) {
+	usage := model.CustomerBillLine{ModelName: "Model A", Quota: 90, CreditQuota: 70, WalletQuota: 20}
 	bill := model.CustomerBillView{
 		CustomerBill: model.CustomerBill{
-			CNYPerQuota: "1", OriginalDueQuota: 55, RepaidAtIssueQuota: 15,
-			Due: time.Date(2026, 12, 31, 16, 0, 0, 0, time.UTC).Unix(),
+			CNYPerQuota: "1", OriginalDueQuota: 55, RepaidAtIssueQuota: 15, RepaidAtIssueCNY: "15.00",
+			Due:    time.Date(2026, 12, 31, 16, 0, 0, 0, time.UTC).Unix(),
+			Totals: usage,
+			Lines:  []model.CustomerBillLine{usage},
 		},
-		RepaidQuota: 40, OutstandingQuota: 30, OutstandingCNY: "30.00",
+		RepaidQuota: 40, RepaidCNY: "40.00", RepaidAfterIssueCNY: "25.00", OutstandingQuota: 30, OutstandingCNY: "30.00",
 	}
-	content := readBillPDF(t, bill)
-	require.Contains(t, content, "剩余待付")
-	require.Contains(t, content, "¥30.00")
-	require.Contains(t, content, "2026-12-31")
+	content := strings.Join(strings.Fields(readBillPDF(t, bill)), " ")
+	require.Contains(t, content, "本期消费 ¥90.00 预充值消费 ¥20.00 授信剩余额度 -")
+	require.Contains(t, content, "本期已回款 ¥40.00 剩余待付 到期还款日 ¥30.00 2026-12-31 客户")
 	require.NotContains(t, content, "出账时应还")
 	require.NotContains(t, content, "抵扣")
+
+	bill.CarriedDebtQuota = 12
+	bill.OutstandingCNY = "42.00"
+	content = strings.Join(strings.Fields(readBillPDF(t, bill)), " ")
+	require.Contains(t, content, "本期消费 ¥102.00")
+	require.Contains(t, content, "Model A 0 0 ¥90.00 模型费用合计 ¥90.00 本期已回款 ¥40.00 剩余待付 到期还款日 ¥42.00")
+	require.NotContains(t, content, "以前未出账欠款")
 
 	// With a fractional quota conversion, the API's collectible amount is
 	// authoritative. Recomputing the balance from quotas would show ¥50.40.

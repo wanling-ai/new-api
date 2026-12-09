@@ -53,7 +53,7 @@ func (w *WalletFunding) reserve(amount int, requireAvailable bool) error {
 	if requireAvailable {
 		reserved, err = model.TryReserveUserQuota(w.userId, amount)
 	} else {
-		err = model.DecreaseUserQuota(w.userId, amount, true)
+		err = model.ReserveDeliveredUserQuota(w.userId, amount)
 		reserved = err == nil
 	}
 	if err != nil {

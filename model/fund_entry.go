@@ -17,18 +17,23 @@ import (
 // (2ecab3a74, cb4ae28a6, 2f994da16). QuotaDelta is in gateway quota units.
 // CashFen records the CNY amount in fen when the order supplies it.
 type FundEntry struct {
-	Id         int    `json:"id"`
-	UserId     int    `json:"user_id" gorm:"index"`
-	CreatedAt  int64  `json:"created_at" gorm:"bigint;index"`
-	Account    string `json:"account" gorm:"type:varchar(16);index"`
-	Kind       string `json:"kind" gorm:"type:varchar(24);index"`
-	QuotaDelta int64  `json:"quota_delta" gorm:"bigint"`
-	CashFen    int64  `json:"cash_fen" gorm:"bigint"`
-	Source     string `json:"source" gorm:"type:varchar(32);index"`
-	RefType    string `json:"ref_type" gorm:"type:varchar(24);not null;uniqueIndex:idx_fund_entry_ref,priority:1"`
-	RefId      string `json:"ref_id" gorm:"type:varchar(64);not null;uniqueIndex:idx_fund_entry_ref,priority:2"`
-	OperatorId int    `json:"operator_id" gorm:"index"`
-	Remark     string `json:"remark" gorm:"type:varchar(255)"`
+	Id                        int    `json:"id"`
+	UserId                    int    `json:"user_id" gorm:"index;index:idx_fund_bill_pending,priority:2"`
+	CreatedAt                 int64  `json:"created_at" gorm:"bigint;index"`
+	Account                   string `json:"account" gorm:"type:varchar(16);index"`
+	Kind                      string `json:"kind" gorm:"type:varchar(24);index"`
+	QuotaDelta                int64  `json:"quota_delta" gorm:"bigint"`
+	CashFen                   int64  `json:"cash_fen" gorm:"bigint"`
+	Source                    string `json:"source" gorm:"type:varchar(32);index"`
+	RefType                   string `json:"ref_type" gorm:"type:varchar(24);not null;uniqueIndex:idx_fund_entry_ref,priority:1"`
+	RefId                     string `json:"ref_id" gorm:"type:varchar(64);not null;uniqueIndex:idx_fund_entry_ref,priority:2"`
+	ReceiptID                 *int   `json:"-"`
+	ReceiptCashFen            *int64 `json:"-"`
+	BillCashPending           bool   `json:"-" gorm:"not null;default:false;index:idx_fund_bill_pending,priority:1"`
+	BillCashEventCutoff       *int   `json:"-"`
+	CreditAttributionComplete bool   `json:"-" gorm:"not null;default:false"`
+	OperatorId                int    `json:"operator_id" gorm:"index"`
+	Remark                    string `json:"remark" gorm:"type:varchar(255)"`
 }
 
 const (
@@ -79,7 +84,7 @@ func RecordAdminCashPayment(entry FundEntry, operatorRole int) (CashInflowResult
 		}
 		return CashInflowResult{}, err
 	}
-	syncWalletQuotaCache(entry.UserId, int(result.WalletAdded), "offline payment")
+	syncWalletAfterAccountCommit(entry.UserId, int(result.WalletAdded), "offline payment")
 	return result, nil
 }
 
@@ -108,7 +113,7 @@ func applyCashInflowTx(tx *gorm.DB, entry FundEntry, userUpdates map[string]any,
 		return CashInflowResult{}, err
 	}
 	var user User
-	if err := lockForUpdate(lockedUser).Select("id", "quota", "credit_used", "credit_settled", "role", "customer_billing_started_at").Take(&user).Error; err != nil {
+	if err := lockForUpdate(lockedUser).Select("id", "quota", "credit_used", "credit_settled", "role", "wallet_reserved_quota", "customer_billing_started_at").Take(&user).Error; err != nil {
 		return CashInflowResult{}, err
 	}
 	if operatorRole != nil && *operatorRole != common.RoleRootUser && *operatorRole <= user.Role {
@@ -117,20 +122,46 @@ func applyCashInflowTx(tx *gorm.DB, entry FundEntry, userUpdates map[string]any,
 	if entry.CreatedAt == 0 {
 		entry.CreatedAt = common.GetTimestamp()
 	}
+	if user.CustomerBillingStartedAt > 0 {
+		// Historical receipts may have been posted before their applications.
+		err := tx.Transaction(func(tx *gorm.DB) error {
+			return reconcileCustomerCreditAttribution(tx, user, false)
+		})
+		if err != nil && !errors.Is(err, ErrCustomerBillBalance) {
+			return CashInflowResult{}, err
+		}
+	}
 	settled := min(entry.QuotaDelta, int64(max(user.CreditUsed, 0)))
+	trackCredit := user.CustomerBillingStartedAt > 0
+	if trackCredit && settled > 0 {
+		tracked, err := customerBillUnpaidCredit(tx, user.Id)
+		if err != nil {
+			return CashInflowResult{}, err
+		}
+		// A receipt still posts to the account if old usage details are missing.
+		// Finish tracking the credit repayment when the usage is recovered.
+		trackCredit = tracked == int64(user.CreditUsed)
+	}
 	prepay := entry
 	prepay.Account, prepay.Kind = FundAccountCash, FundKindPrepay
 	prepay.RefId = fundEntryRef(entry.RefId, "")
+	receivedFen := entry.CashFen
+	prepay.ReceiptCashFen = &receivedFen
+	prepay.BillCashPending = user.CustomerBillingStartedAt > 0 && receivedFen > 0
+	if prepay.BillCashPending && trackCredit {
+		var cutoff int
+		err := tx.Transaction(func(tx *gorm.DB) error {
+			return tx.Model(&CustomerBillEvent{}).Where("user_id = ?", user.Id).
+				Select("COALESCE(MAX(id), 0)").Scan(&cutoff).Error
+		})
+		if err == nil {
+			prepay.BillCashEventCutoff = &cutoff
+		} else {
+			common.SysError(fmt.Sprintf("failed to record bill receipt usage cutoff for user %d: %v", user.Id, err))
+		}
+	}
 	prepay.QuotaDelta -= settled
 	prepay.CashFen -= receiptProportionalFen(entry, settled)
-	plan, err := planCustomerBillCashInflow(tx, user, entry)
-	if err != nil {
-		return CashInflowResult{}, err
-	}
-	if plan != nil {
-		settled = plan.repaidQuota
-		prepay.QuotaDelta, prepay.CashFen = plan.walletQuota, plan.walletFen
-	}
 	if int64(user.Quota) > common.MaxWalletQuota-prepay.QuotaDelta || int64(user.CreditSettled) > math.MaxInt64-settled {
 		return CashInflowResult{}, ErrTopUpQuotaLimitExceeded
 	}
@@ -145,13 +176,15 @@ func applyCashInflowTx(tx *gorm.DB, entry FundEntry, userUpdates map[string]any,
 		entry.Account, entry.Kind = FundAccountCredit, FundKindARSettle
 		entry.QuotaDelta, entry.CashFen = -settled, settledFen
 		entry.RefId = fundEntryRef(entry.RefId, ":ar")
+		entry.ReceiptID = &prepay.Id
+		entry.CreditAttributionComplete = trackCredit
 		if err := tx.Create(&entry).Error; err != nil {
 			return CashInflowResult{}, err
 		}
-		if plan != nil {
-			if err := plan.persist(tx, entry.Id); err != nil {
-				return CashInflowResult{}, err
-			}
+	}
+	if trackCredit {
+		if _, err := applyCustomerCreditRepayment(tx, user.Id, settled, 0); err != nil {
+			return CashInflowResult{}, err
 		}
 	}
 

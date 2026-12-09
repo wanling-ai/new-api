@@ -328,15 +328,22 @@ func is64BitIntegerType(dbType common.DatabaseType, dataType string) bool {
 func CheckCustomerBillingSchema(db *gorm.DB) error {
 	migrator := db.Migrator()
 	if !migrator.HasColumn(&User{}, "CustomerBillingStartedAt") ||
+		!migrator.HasColumn(&User{}, "WalletReservedQuota") ||
+		!migrator.HasColumn(&FundEntry{}, "ReceiptID") ||
+		!migrator.HasColumn(&FundEntry{}, "ReceiptCashFen") ||
+		!migrator.HasColumn(&FundEntry{}, "CreditAttributionComplete") ||
+		!migrator.HasColumn(&FundEntry{}, "BillCashPending") ||
+		!migrator.HasColumn(&FundEntry{}, "BillCashEventCutoff") ||
 		!migrator.HasColumn(&Midjourney{}, "CustomerBillLocalReference") ||
 		!migrator.HasColumn(&CustomerBillEvent{}, "OpeningFundEntryID") ||
-		!migrator.HasColumn(&CustomerBillEvent{}, "CashRemainderFen") ||
+		!migrator.HasColumn(&CustomerBillEvent{}, "WalletDebtQuota") ||
 		!migrator.HasColumn(&CustomerBill{}, "RepaidAtIssueCNY") ||
-		!migrator.HasColumn(&CustomerBillAllocation{}, "AppliedFen") ||
-		!migrator.HasColumn(&CustomerBillAllocation{}, "ReceiptQuota") ||
-		!migrator.HasColumn(&CustomerBillAllocation{}, "ReturnedQuota") ||
-		!migrator.HasColumn(&CustomerBillAllocation{}, "ReceiptFen") ||
-		!migrator.HasColumn(&CustomerBillAllocation{}, "ReturnedFen") {
+		!migrator.HasColumn(&CustomerBill{}, "OriginalDueFen") ||
+		!migrator.HasColumn(&CustomerBill{}, "OriginalWalletDueQuota") ||
+		!migrator.HasColumn(&CustomerBill{}, "MonthlyPeriod") ||
+		!migrator.HasColumn(&CustomerBill{}, "CarriedDebtQuota") ||
+		!migrator.HasColumn(&CustomerBill{}, "CarryFundEntryCutoff") ||
+		!migrator.HasColumn(&CustomerBillAllocation{}, "AppliedFen") {
 		return errors.New("customer billing schema is missing; complete the master node migration before starting this node")
 	}
 	return nil

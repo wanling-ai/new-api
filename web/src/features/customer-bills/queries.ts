@@ -21,19 +21,10 @@ import { keepPreviousData, queryOptions, useQuery } from '@tanstack/react-query'
 import { getUser } from '@/features/users/api'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
-import { getBill, getBillingStatus, listBills } from './api'
+import { getBill, listBills } from './api'
 
 export function customerBillKey(userID: number) {
   return ['customer-bills', userID] as const
-}
-
-export function billingStatusOptions(userID: number) {
-  return queryOptions({
-    queryKey: [...customerBillKey(userID), 'status'],
-    queryFn: () => getBillingStatus(userID),
-    refetchOnMount: 'always',
-    refetchOnWindowFocus: 'always',
-  })
 }
 
 export function billListOptions(userID: number, page: number) {
@@ -41,28 +32,6 @@ export function billListOptions(userID: number, page: number) {
     queryKey: [...customerBillKey(userID), 'list', page],
     queryFn: () => listBills(userID, page),
     placeholderData: keepPreviousData,
-    refetchOnWindowFocus: 'always',
-  })
-}
-
-export function issuedBillPeriodsOptions(userID: number) {
-  return queryOptions({
-    queryKey: [...customerBillKey(userID), 'issued-periods'],
-    queryFn: async () => {
-      const pageSize = 100
-      const first = await listBills(userID, 1, pageSize)
-      const bills = [...first.items]
-      for (let page = 2; page <= Math.ceil(first.total / pageSize); page++) {
-        const more = await listBills(userID, page, pageSize)
-        bills.push(...more.items)
-      }
-      return bills.map(({ id, number, start, end }) => ({
-        id,
-        number,
-        start,
-        end,
-      }))
-    },
     refetchOnWindowFocus: 'always',
   })
 }

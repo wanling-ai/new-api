@@ -16,55 +16,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-const DAY = 86_400_000
+import type { CustomerBill } from './api'
+
 const BEIJING_OFFSET = 8 * 3_600_000
-
-type BillDateRange = { startDate: string; endDate: string }
-
-export function billingDates(now = new Date()): {
-  start_date: string
-  end_date: string
-  due_date: string
-} {
-  const beijingNow = now.getTime() + BEIJING_OFFSET
-  const end = new Date(beijingNow - DAY).toISOString().slice(0, 10)
-  return {
-    start_date: `${end.slice(0, 7)}-01`,
-    end_date: end,
-    due_date: new Date(beijingNow + 30 * DAY).toISOString().slice(0, 10),
-  }
-}
 
 export function billDate(unix: number): string {
   return new Date(unix * 1000 + BEIJING_OFFSET).toISOString().slice(0, 10)
-}
-
-export function shiftBillDate(day: string, amount: number): string {
-  return new Date(Date.parse(day) + amount * DAY).toISOString().slice(0, 10)
-}
-
-export function availableBillPeriods(
-  first: string,
-  last: string,
-  issued: BillDateRange[]
-): BillDateRange[] {
-  const available: BillDateRange[] = []
-  let startDate = first
-  for (const period of [...issued].sort((a, b) =>
-    a.startDate.localeCompare(b.startDate)
-  )) {
-    if (startDate > last || period.startDate > last) break
-    if (period.endDate < startDate) continue
-    if (period.startDate > startDate) {
-      available.push({
-        startDate,
-        endDate: shiftBillDate(period.startDate, -1),
-      })
-    }
-    startDate = shiftBillDate(period.endDate, 1)
-  }
-  if (startDate <= last) available.push({ startDate, endDate: last })
-  return available
 }
 
 export function formatBillCNY(
@@ -86,4 +43,9 @@ export function formatBillCNY(
 
 export function formatBillPayment(cny: string): string {
   return formatBillCNY(cny.replace('.', ''), '0.01')
+}
+
+export function formatBilledConsumption(bill: CustomerBill): string {
+  const quota = BigInt(bill.totals.quota) + BigInt(bill.carried_debt_quota ?? 0)
+  return formatBillCNY(quota.toString(), bill.cny_per_quota, 6)
 }

@@ -18,7 +18,6 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { Plus } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -34,12 +33,8 @@ import { Button } from '@/components/ui/button'
 
 import { BILL_PAGE_SIZE, type CustomerBill } from './api'
 import { BillBreadcrumb, PendingBillPayments } from './bill-page-parts'
-import { billDate, formatBillCNY, formatBillPayment } from './format'
-import {
-  billListOptions,
-  billingStatusOptions,
-  useBillingCustomerName,
-} from './queries'
+import { billDate, formatBilledConsumption, formatBillPayment } from './format'
+import { billListOptions, useBillingCustomerName } from './queries'
 
 export function CustomerBillList(props: { userID: number }) {
   const { t } = useTranslation()
@@ -47,12 +42,9 @@ export function CustomerBillList(props: { userID: number }) {
   const userId = String(userID)
   const customerName = useBillingCustomerName(userID)
   const [page, setPage] = useState(1)
-  const status = useQuery(billingStatusOptions(userID))
-  const billingActive = (status.data?.started_at ?? 0) > 0
-  const bills = useQuery({
-    ...billListOptions(userID, page),
-    enabled: billingActive,
-  })
+  const bills = useQuery(billListOptions(userID, page))
+  const status = bills.data?.status
+  const billingInactive = status?.started_at === 0
   const totalPages = Math.max(
     1,
     Math.ceil((bills.data?.total ?? 0) / BILL_PAGE_SIZE)
@@ -86,7 +78,7 @@ export function CustomerBillList(props: { userID: number }) {
       header: t('Period consumption'),
       className: 'text-right',
       cellClassName: 'text-right tabular-nums',
-      cell: (bill) => formatBillCNY(bill.totals.quota, bill.cny_per_quota, 6),
+      cell: formatBilledConsumption,
     },
     {
       id: 'outstanding',
@@ -101,29 +93,16 @@ export function CustomerBillList(props: { userID: number }) {
   ]
 
   return (
-    <SectionPageLayout stackActionsOnMobile>
+    <SectionPageLayout>
       <SectionPageLayout.Breadcrumb>
         <BillBreadcrumb current={customerName} />
       </SectionPageLayout.Breadcrumb>
       <SectionPageLayout.Title>{t('Customer bills')}</SectionPageLayout.Title>
-      <SectionPageLayout.Actions>
-        {billingActive && (
-          <Button
-            size='sm'
-            render={<Link to='/users/$userId/bills/new' params={{ userId }} />}
-          >
-            <Plus />
-            {t('Generate bill')}
-          </Button>
-        )}
-      </SectionPageLayout.Actions>
       <SectionPageLayout.Content>
         <div className='space-y-4'>
-          {status.isPending && <LoadingState />}
-          {status.isError && (
-            <ErrorState onRetry={() => void status.refetch()} />
-          )}
-          {status.data && !billingActive && (
+          {bills.isPending && <LoadingState />}
+          {bills.isError && <ErrorState onRetry={() => void bills.refetch()} />}
+          {billingInactive && (
             <EmptyState
               title={t(
                 'Set a positive credit limit to start customer billing.'
@@ -131,25 +110,17 @@ export function CustomerBillList(props: { userID: number }) {
               bordered
             />
           )}
-          {status.data && billingActive && (
+          {status && !billingInactive && (
             <>
               <p className='text-muted-foreground text-sm'>
-                {t('Billing enabled on')} {billDate(status.data.started_at)}
-                {' · '}
-                {t('Historical outstanding')}{' '}
-                {formatBillCNY(
-                  status.data.historical_outstanding_quota,
-                  status.data.cny_per_quota
+                {t(
+                  'Bills are issued on the 1st for the previous month and are due on the 15th (Beijing time).'
                 )}
               </p>
-              <PendingBillPayments status={status.data} />
+              <PendingBillPayments status={status} />
             </>
           )}
-          {billingActive && bills.isPending && <LoadingState />}
-          {billingActive && bills.isError && (
-            <ErrorState onRetry={() => void bills.refetch()} />
-          )}
-          {billingActive && bills.data?.items.length === 0 && (
+          {!billingInactive && bills.data?.items.length === 0 && (
             <EmptyState title={t('No bills issued yet')} bordered />
           )}
           {bills.data && bills.data.items.length > 0 && (

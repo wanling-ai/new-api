@@ -34,4 +34,6 @@ export const SYSTEM_TASK_TYPE_LABEL: Record<string, string> = {
   sync_models: 'Model sync',
   sync_subscription_plans: 'Subscription plan sync',
   cost_backfill: 'Historical cost backfill',
+  customer_bill_monthly: 'Monthly bill generation',
+  customer_bill_cash: 'Bill payment reconciliation',
 }

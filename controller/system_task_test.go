@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -13,6 +14,25 @@ import (
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
+
+func TestMonthlyCustomerBillScheduleUsesBeijingMonthBoundary(t *testing.T) {
+	handler := monthlyCustomerBillHandler{}
+	boundary := time.Date(2026, time.December, 31, 16, 0, 0, 0, time.UTC)
+	previous := &model.SystemTask{
+		Status: model.SystemTaskStatusSucceeded, CreatedAt: boundary.AddDate(0, -1, 0).Unix(),
+		Result: `{"issued_count":1,"checked_unbilled_periods":true}`,
+	}
+	require.False(t, handler.ShouldScheduleAt(boundary.Add(-time.Second), previous))
+	require.True(t, handler.ShouldScheduleAt(boundary, previous))
+	require.True(t, handler.ShouldScheduleAt(boundary.Add(48*time.Hour), nil))
+	previous.CreatedAt = boundary.Unix()
+	require.False(t, handler.ShouldScheduleAt(boundary.Add(48*time.Hour), previous))
+	previous.Result = `{"issued_count":1}`
+	require.True(t, handler.ShouldScheduleAt(boundary.Add(48*time.Hour), previous))
+	previous.Status, previous.UpdatedAt = model.SystemTaskStatusFailed, boundary.Unix()
+	require.False(t, handler.ShouldScheduleAt(boundary.Add(59*time.Minute), previous))
+	require.True(t, handler.ShouldScheduleAt(boundary.Add(time.Hour), previous))
+}
 
 func TestSystemTaskListFiltersAndPaginationResponse(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})

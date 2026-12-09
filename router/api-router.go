@@ -342,9 +342,7 @@ func SetApiRouter(router *gin.Engine) {
 
 		customerBillRoute := apiRouter.Group("/customer-bills/users/:id", middleware.DisableCache(), middleware.AdminAuth())
 		customerBillRoute.GET("/status", controller.GetCustomerBillingStatus)
-		customerBillRoute.POST("/preview", controller.PreviewCustomerBill)
 		customerBillRoute.GET("/", controller.ListCustomerBills)
-		customerBillRoute.POST("/", controller.IssueCustomerBill)
 		customerBillRoute.GET("/:bill_id", controller.GetCustomerBill)
 		customerBillRoute.GET("/:bill_id/export", controller.ExportCustomerBill)
 

@@ -27,6 +27,8 @@ const (
 	SystemTaskTypeChannelBalance = "channel_balance"
 	SystemTaskTypeCleanup        = "system_task_cleanup"
 	SystemTaskTypeCostBackfill   = "cost_backfill"
+	SystemTaskTypeCustomerBill   = "customer_bill_monthly"
+	SystemTaskTypeBillCash       = "customer_bill_cash"
 
 	systemTaskCleanupBatchSize = 500
 )

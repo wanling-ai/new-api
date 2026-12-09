@@ -24,7 +24,13 @@ func ExportCustomerBill(c *gin.Context) {
 	if ctx.Err() != nil {
 		return
 	}
-	view, ok := customerBillForRequest(c)
+	detail := c.Query("detail") == "1"
+	asPDF := !detail && c.Query("format") != "csv"
+	readBill := model.GetCustomerBill
+	if asPDF {
+		readBill = model.GetCustomerBillWithCurrentCredit
+	}
+	view, ok := customerBillForRequest(c, readBill)
 	if !ok {
 		return
 	}
@@ -39,8 +45,7 @@ func ExportCustomerBill(c *gin.Context) {
 	}
 	defer release()
 	zh := strings.HasPrefix(c.Query("language"), "zh")
-	detail := c.Query("detail") == "1"
-	if !detail && c.Query("format") != "csv" {
+	if asPDF {
 		data, err := billpdf.Render(view, zh)
 		if ctx.Err() != nil {
 			return
@@ -50,6 +55,7 @@ func ExportCustomerBill(c *gin.Context) {
 			return
 		}
 		c.Header("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": view.Number + ".pdf"}))
+		c.Header("Cache-Control", "private, no-store")
 		c.Data(http.StatusOK, "application/pdf", data)
 		return
 	}
@@ -148,7 +154,8 @@ func writeCustomerBillSummary(w *csv.Writer, bill model.CustomerBill, zh bool) e
 	}
 	location := time.FixedZone("Asia/Shanghai", 8*3600)
 	date := func(unix int64) string { return time.Unix(unix, 0).In(location).Format(time.DateOnly) }
-	rows := []struct{ english, chinese, value string }{
+	type summaryRow struct{ english, chinese, value string }
+	rows := []summaryRow{
 		{"Bill number", "账单号", bill.Number},
 		{"Customer", "客户", customerBillCSVText(bill.Username)},
 		{"Start date", "开始日期", date(bill.Start)},
@@ -156,7 +163,12 @@ func writeCustomerBillSummary(w *csv.Writer, bill model.CustomerBill, zh bool) e
 		{"Issue date", "出账日期", date(bill.IssuedAt)},
 		{"Due date", "付款到期日", date(bill.Due - 1)},
 		{"Currency", "币种", "CNY"},
-		{"Consumption", "本期消费", formatMoney(bill.Totals.Quota)},
+		{"Consumption", "本期消费", rate.Mul(bill.BilledConsumptionQuota()).StringFixed(2)},
+	}
+	if bill.CarriedDebtQuota > 0 {
+		rows = append(rows, summaryRow{"Of which, prior unbilled debt", "其中以前未出账欠款", formatMoney(bill.CarriedDebtQuota)})
+	}
+	rows = append(rows, []summaryRow{
 		{"Wallet used", "余额扣款", formatMoney(bill.Totals.WalletQuota)},
 		{"Credit used", "授信扣款", formatMoney(bill.Totals.CreditQuota)},
 		{"Repaid before issue", "出账前已还", repaidBefore},
@@ -165,7 +177,7 @@ func writeCustomerBillSummary(w *csv.Writer, bill model.CustomerBill, zh bool) e
 		{"Earlier bills outstanding at issue", "出账时以前账期未结", formatMoney(bill.EarlierAtIssueQuota)},
 		{"Credit limit at issue", "出账时授信上限", formatMoney(int64(bill.CreditLimitAtIssue))},
 		{"Available credit at issue", "出账时可用授信", formatMoney(int64(bill.CreditAvailableAtIssue))},
-	}
+	}...)
 	for _, row := range rows {
 		label := row.english
 		if zh {

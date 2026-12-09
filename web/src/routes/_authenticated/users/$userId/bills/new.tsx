@@ -16,17 +16,16 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { createFileRoute } from '@tanstack/react-router'
-
-import { CreateCustomerBill } from '@/features/customer-bills/create-bill'
+import { createFileRoute, redirect } from '@tanstack/react-router'
 
 export const Route = createFileRoute('/_authenticated/users/$userId/bills/new')(
   {
-    component: CreateBillRoute,
+    beforeLoad: ({ params }) => {
+      throw redirect({
+        to: '/users/$userId/bills',
+        params,
+        replace: true,
+      })
+    },
   }
 )
-
-function CreateBillRoute() {
-  const { billingUserID } = Route.useRouteContext()
-  return <CreateCustomerBill userID={billingUserID} />
-}

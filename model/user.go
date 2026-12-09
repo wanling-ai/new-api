@@ -99,6 +99,7 @@ type User struct {
 	CreditUsed           int     `json:"credit_used" gorm:"type:bigint;not null;default:0"`
 	CreditSettled        int     `json:"credit_settled" gorm:"type:bigint;not null;default:0"`
 
+	WalletReservedQuota      int64 `json:"-" gorm:"type:bigint;not null;default:0"`
 	CustomerBillingStartedAt int64 `json:"-" gorm:"type:bigint;not null;default:0"`
 
 	UsedQuota        int                        `json:"used_quota" gorm:"type:int;default:0;column:used_quota"` // used quota

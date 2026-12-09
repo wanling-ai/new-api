@@ -642,7 +642,7 @@ func refundTaskWallet(row any, rowID int64, userID, quota, refund, credit int, s
 	if err != nil || !won {
 		return false, 0, err
 	}
-	syncWalletQuotaCache(userID, walletAdded, "task refund")
+	syncWalletAfterAccountCommit(userID, walletAdded, "task refund")
 	return true, reduced, nil
 }
 
@@ -702,7 +702,7 @@ func refundTerminalTask(ctx context.Context, userID, quota, creditUsed, tokenID,
 		return false, 0, err
 	}
 	if subscriptionID == 0 {
-		syncWalletQuotaCache(userID, walletAdded, "task refund")
+		syncWalletAfterAccountCommit(userID, walletAdded, "task refund")
 	}
 	if common.RedisEnabled && tokenID > 0 {
 		if token, err := GetTokenById(tokenID); err == nil {

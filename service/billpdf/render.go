@@ -63,8 +63,8 @@ type document struct {
 	zh    bool
 }
 
-// Render makes a single customer-facing statement. The usage and credit cards
-// use the issue snapshot. The amount due comes from the reconciled bill view.
+// Render makes a single customer-facing statement with issued usage, current
+// account credit, payments applied, and the reconciled amount due.
 func Render(bill model.CustomerBillView, zh bool) ([]byte, error) {
 	rate, err := decimal.NewFromString(bill.CNYPerQuota)
 	if err != nil {
@@ -73,6 +73,13 @@ func Render(bill model.CustomerBillView, zh bool) ([]byte, error) {
 	payable, err := decimal.NewFromString(bill.OutstandingCNY)
 	if err != nil {
 		return nil, err
+	}
+	repaid := decimal.Zero
+	if bill.RepaidCNY != "" {
+		repaid, err = decimal.NewFromString(bill.RepaidCNY)
+		if err != nil {
+			return nil, err
+		}
 	}
 	font, err := loadFont()
 	if err != nil {
@@ -89,8 +96,12 @@ func Render(bill model.CustomerBillView, zh bool) ([]byte, error) {
 	doc := document{pdf: pdf, font: font.face, width: pageWidth - 2*margin, rate: rate, zh: zh}
 	pdf.SetLang(doc.label("zh-CN", "en"))
 	doc.header(bill.CustomerBill)
-	doc.summary(bill.CustomerBill)
-	y := doc.usage(bill.CustomerBill)
+	doc.summary(bill.CustomerBill, bill.CurrentCredit)
+	applied := formatMoney(repaid)
+	if bill.PaymentsPending {
+		applied = doc.label("待核对", "Pending review")
+	}
+	y := doc.usage(bill.CustomerBill, applied)
 	doc.payment(bill, y, formatMoney(payable))
 	var result bytes.Buffer
 	if err := pdf.Output(&result); err != nil {
@@ -109,27 +120,34 @@ func (d document) header(bill model.CustomerBill) {
 	d.rule(106)
 }
 
-func (d document) summary(bill model.CustomerBill) {
-	const gap, top, height = 8.0, 121.0, 61.0
-	cardWidth := (d.width - 3*gap) / 4
-	occupied := max(0, bill.CreditLimitAtIssue-bill.CreditAvailableAtIssue)
-	cards := []struct{ label, value string }{
-		{d.label("本期消费", "Period consumption"), formatMoney(d.cny(bill.Totals.Quota).Round(usagePrecision))},
-		{d.label("授信额度", "Credit limit"), d.money(int64(bill.CreditLimitAtIssue))},
-		{d.label("已占用额度", "Credit occupied"), d.money(int64(occupied))},
-		{d.label("可用额度", "Available credit"), d.money(int64(bill.CreditAvailableAtIssue))},
+func (d document) summary(bill model.CustomerBill, credit *model.CustomerBillCredit) {
+	const gap, top, height, padding = 8.0, 121.0, 61.0, 10.0
+	consumption := d.rate.Mul(bill.BilledConsumptionQuota()).Round(usagePrecision)
+	walletUsed := formatMoney(d.cny(bill.Totals.WalletQuota).Round(usagePrecision))
+	available := "-"
+	if credit != nil {
+		money := func(quota int) string {
+			return formatMoney(credit.CNYPerQuota.Mul(decimal.NewFromInt(int64(quota))).Round(2))
+		}
+		available = money(credit.Available) + "/" + strings.TrimPrefix(money(credit.Limit), "¥")
 	}
+	cards := []struct{ label, value string }{
+		{d.label("本期消费", "Period consumption"), formatMoney(consumption)},
+		{d.label("预充值消费", "Prepaid usage"), walletUsed},
+		{d.label("授信剩余额度", "Credit remaining / total"), available},
+	}
+	cardWidth := (d.width - float64(len(cards)-1)*gap) / float64(len(cards))
 	d.pdf.SetFillColor(246, 247, 249)
 	for i, card := range cards {
 		x := margin + float64(i)*(cardWidth+gap)
 		d.pdf.RoundedRect(x, top, cardWidth, height, 6, "1234", "F")
 		d.pdf.SetTextColor(91, 96, 106)
-		d.cell(x+10, top+9, cardWidth-20, 15, 9, "L", card.label)
-		d.emphasis(x+10, top+27, cardWidth-20, 24, 17, "L", card.value)
+		d.cell(x+padding, top+9, cardWidth-2*padding, 15, 9, "L", card.label)
+		d.emphasis(x+padding, top+27, cardWidth-2*padding, 24, 17, "L", card.value)
 	}
 }
 
-func (d document) usage(bill model.CustomerBill) float64 {
+func (d document) usage(bill model.CustomerBill, applied string) float64 {
 	const tokenWidth, amountWidth, rowHeight = 91.0, 106.0, 24.0
 	y := 195.0
 	modelWidth := d.width - 2*tokenWidth - amountWidth
@@ -175,9 +193,13 @@ func (d document) usage(bill model.CustomerBill) float64 {
 	if difference := total.Sub(displayedSum); !difference.IsZero() {
 		row([4]string{d.label("舍入差额", "Rounding difference"), "", "", formatMoney(difference)}, 9)
 	}
-	d.emphasis(margin+3, y, modelWidth-6, 28, 10, "L", d.label("合计", "Total"))
+	d.emphasis(margin+3, y, modelWidth-6, 28, 10, "L", d.label("模型费用合计", "Total model charges"))
 	d.emphasis(margin+d.width-amountWidth, y, amountWidth-3, 28, 11, "R", formatMoney(total))
-	return y + 42
+	y += 28
+	d.pdf.SetTextColor(91, 96, 106)
+	d.cell(margin+3, y, modelWidth-6, 21, 10, "L", d.label("本期已回款", "Payments applied"))
+	d.cell(margin+d.width-amountWidth, y, amountWidth-3, 21, 10, "R", applied)
+	return y + 35
 }
 
 func (d document) payment(bill model.CustomerBillView, y float64, amount string) {

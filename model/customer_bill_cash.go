@@ -1,12 +1,16 @@
 package model
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"slices"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 func (bill CustomerBill) currencyRate() (decimal.Decimal, error) {
@@ -17,64 +21,85 @@ func (bill CustomerBill) currencyRate() (decimal.Decimal, error) {
 	return rate, nil
 }
 
-// A positive balance always has a payable amount. The minimum collectible
-// amount for a statement is one fen, even if its usage costs less.
-func customerBillPayableFen(rate decimal.Decimal, quota int64, offset decimal.Decimal) decimal.Decimal {
+func customerBillFaceFen(rate decimal.Decimal, quota int64) decimal.Decimal {
 	if quota <= 0 {
 		return decimal.Zero
 	}
-	return decimal.Max(decimal.NewFromInt(1), rate.Mul(decimal.NewFromInt(quota)).Shift(2).Add(offset).Round(0))
+	return decimal.Max(decimal.NewFromInt(1), rate.Mul(decimal.NewFromInt(quota)).Shift(2).Round(0))
 }
 
-func (event CustomerBillEvent) cashRemainder() (decimal.Decimal, error) {
-	if event.CashRemainderFen == "" {
-		return decimal.Zero, nil
+func (bill CustomerBill) OriginalDueCNY() (string, error) {
+	if bill.OriginalDueFen != nil {
+		return decimal.NewFromInt(*bill.OriginalDueFen).Shift(-2).StringFixed(2), nil
 	}
-	return decimal.NewFromString(event.CashRemainderFen)
-}
-
-func customerBillOffsets(db *gorm.DB, ids []int) (map[int]decimal.Decimal, error) {
-	var adjusted []CustomerBillEvent
-	if err := db.Select("bill_id", "cash_remainder_fen").Where("bill_id IN ? AND remaining_quota > 0", ids).
-		Where("cash_remainder_fen <> ? AND cash_remainder_fen <> ?", "", "0").Find(&adjusted).Error; err != nil {
-		return nil, err
-	}
-	offsets := make(map[int]decimal.Decimal, len(adjusted))
-	for _, event := range adjusted {
-		offset, err := event.cashRemainder()
-		if err != nil {
-			return nil, err
-		}
-		offsets[event.BillID] = offsets[event.BillID].Add(offset)
-	}
-	return offsets, nil
-}
-
-func (bill CustomerBill) payableCNY(quota int64, offset decimal.Decimal) (string, error) {
 	rate, err := bill.currencyRate()
 	if err != nil {
 		return "", err
 	}
-	return customerBillPayableFen(rate, quota, offset).Shift(-2).StringFixed(2), nil
+	credit := customerBillFaceFen(rate, bill.OriginalDueQuota-bill.OriginalWalletDueQuota)
+	wallet := customerBillFaceFen(rate, bill.OriginalWalletDueQuota)
+	return credit.Add(wallet).Shift(-2).StringFixed(2), nil
 }
 
-func (bill CustomerBill) OriginalDueCNY() (string, error) {
-	return bill.payableCNY(bill.OriginalDueQuota, decimal.Zero)
+type customerBillCashBalance struct {
+	BillID        int
+	Principal     int64
+	AppliedFen    int64
+	UnpricedQuota int64
 }
 
-func customerBillRepaidBeforeIssue(db *gorm.DB, view CustomerBillView) (string, error) {
-	events := customerBillEvents(db, view.UserID, CustomerBillPeriod{Start: view.Start, End: view.End, Due: view.Due})
-	var allocated struct{ Quota, Fen int64 }
-	if err := db.Model(&CustomerBillAllocation{}).Where("event_id IN (?) AND applied_fen IS NOT NULL", events.Select("id")).
-		Select("COALESCE(SUM(quota), 0) AS quota, COALESCE(SUM(applied_fen), 0) AS fen").Scan(&allocated).Error; err != nil {
-		return "", err
-	}
-	rate, err := view.currencyRate()
+func (balance customerBillCashBalance) paidFen(rate decimal.Decimal) decimal.Decimal {
+	return decimal.NewFromInt(balance.AppliedFen).Add(rate.Mul(decimal.NewFromInt(balance.UnpricedQuota)).Shift(2).Round(0))
+}
+
+func (balance customerBillCashBalance) dueFen(rate decimal.Decimal) decimal.Decimal {
+	return decimal.Max(decimal.Zero, customerBillFaceFen(rate, balance.Principal).Sub(balance.paidFen(rate)))
+}
+
+func (balance customerBillCashBalance) display(bill CustomerBill) (string, int64, error) {
+	rate, err := bill.currencyRate()
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
-	return decimal.NewFromInt(allocated.Fen).Shift(-2).
-		Add(rate.Mul(decimal.NewFromInt(view.RepaidAtIssueQuota - allocated.Quota))).StringFixed(2), nil
+	fen := balance.dueFen(rate)
+	return fen.Shift(-2).StringFixed(2), fen.Div(rate.Shift(2)).Ceil().IntPart(), nil
+}
+
+// Historical quota-only applications retain their original statement value.
+// New receipts always populate AppliedFen with verified cash.
+const customerBillAppliedSums = `COALESCE(SUM(a.applied_fen), 0) AS applied_fen,
+	COALESCE(SUM(CASE WHEN a.applied_fen IS NULL THEN a.quota ELSE 0 END), 0) AS unpriced_quota`
+
+func customerBillCashBalances(db *gorm.DB, ids []int, before int64, cutoff *int) (map[int]customerBillCashBalance, error) {
+	balances := make(map[int]customerBillCashBalance, len(ids))
+	var rows []customerBillCashBalance
+	events := db.Model(&CustomerBillEvent{}).Where("bill_id IN ?", ids)
+	if cutoff != nil {
+		events = events.Where("id <= ?", *cutoff)
+	} else if before > 0 {
+		events = events.Where("occurred_at < ?", before)
+	}
+	if err := events.Group("bill_id").Select("bill_id, SUM(credit_quota + wallet_debt_quota) AS principal").Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		balances[row.BillID] = row
+	}
+	rows = nil
+	if err := db.Table("customer_bill_allocations AS a").
+		Joins("JOIN customer_bill_events AS e ON e.id = a.event_id").
+		Joins("JOIN customer_bills AS b ON b.id = e.bill_id").
+		Joins("JOIN fund_entries AS f ON f.id = a.fund_entry_id").
+		Where("e.bill_id IN ?", ids).
+		Where("(b.carried_debt_quota = 0 OR e.period_at >= ? OR f.id > b.carry_fund_entry_cutoff)", clause.Column{Table: "b", Name: "start"}).
+		Group("e.bill_id").Select("e.bill_id, " + customerBillAppliedSums).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		row.Principal = balances[row.BillID].Principal
+		balances[row.BillID] = row
+	}
+	return balances, nil
 }
 
 func (view *CustomerBillView) setCustomerBillPaymentAmounts() error {
@@ -82,21 +107,19 @@ func (view *CustomerBillView) setCustomerBillPaymentAmounts() error {
 	if err != nil {
 		return err
 	}
-	var pricedQuota int64
-	totalApplied := decimal.Zero
+	total := decimal.Zero
 	for i := range view.Payments {
 		payment := &view.Payments[i]
-		view.RepaidQuota += payment.Quota
-		amount := rate.Mul(decimal.NewFromInt(payment.Quota))
-		if payment.AppliedFen != nil {
-			amount = decimal.NewFromInt(*payment.AppliedFen).Shift(-2)
-			pricedQuota += payment.Quota
-			totalApplied = totalApplied.Add(amount)
-		}
+		amount := decimal.NewFromInt(payment.AppliedFen).Shift(-2).
+			Add(rate.Mul(decimal.NewFromInt(payment.Quota - payment.PricedQuota)))
 		payment.AppliedCNY = amount.StringFixed(2)
+		if payment.Quota == 0 {
+			payment.Quota = amount.Div(rate).Floor().IntPart()
+		}
+		total = total.Add(amount)
 	}
-	quotaRepaid := view.RepaidQuota - pricedQuota
-	total := totalApplied.Add(rate.Mul(decimal.NewFromInt(quotaRepaid))).Round(2)
+	total = total.Round(2)
+	view.RepaidQuota = total.Div(rate).Floor().IntPart()
 	before := rate.Mul(decimal.NewFromInt(view.RepaidAtIssueQuota)).Round(2)
 	if view.RepaidAtIssueCNY != "" {
 		before, err = decimal.NewFromString(view.RepaidAtIssueCNY)
@@ -110,463 +133,260 @@ func (view *CustomerBillView) setCustomerBillPaymentAmounts() error {
 	return nil
 }
 
-const customerBillAllocationBatchSize = 200
-
-type customerBillAllocationBatch struct {
-	allocations  []CustomerBillAllocation
-	paidEvents   []int
-	remainders   map[int]int64
-	eventOffsets map[int]string
-}
-
-type customerBillCashPlan struct {
-	customerBillAllocationBatch
-	repaidQuota int64
-	walletQuota int64
-	walletFen   int64
-}
-
-// The receipt transaction already holds the account lock. Pricing and event
-// selection here reflect the debt that exists before this receipt is committed.
-func planCustomerBillCashInflow(tx *gorm.DB, user User, entry FundEntry) (*customerBillCashPlan, error) {
-	if user.CustomerBillingStartedAt == 0 || user.CreditUsed <= 0 {
-		return nil, nil
-	}
-	// A receipt written by a previous version may need to be matched first.
-	// Roll back partial replay before recording a receipt that still needs review.
-	err := tx.Transaction(func(tx *gorm.DB) error {
-		_, err := reconcileCustomerBillPayments(tx, user)
-		return err
-	})
-	if errors.Is(err, ErrCustomerBillBalance) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	var events []CustomerBillEvent
-	if err := tx.Select("id", "bill_id", "remaining_quota", "cash_remainder_fen").
-		Where("user_id = ? AND remaining_quota > 0", user.Id).
-		Order("period_at ASC, occurred_at ASC, id ASC").Find(&events).Error; err != nil {
-		return nil, err
-	}
-	var outstanding int64
-	for _, event := range events {
-		if event.RemainingQuota > int64(user.CreditUsed)-outstanding {
-			return nil, nil
-		}
-		outstanding += event.RemainingQuota
-	}
-	if outstanding != int64(user.CreditUsed) {
-		// Keep the actual receipt in the account ledger. The bill remains
-		// pending until its missing usage is reconciled.
-		return nil, nil
-	}
-	plan := &customerBillCashPlan{walletQuota: entry.QuotaDelta, walletFen: entry.CashFen}
-	if !slices.ContainsFunc(events, func(event CustomerBillEvent) bool { return event.BillID != 0 }) {
-		plan.repaidQuota = min(entry.QuotaDelta, outstanding)
-		plan.walletQuota -= plan.repaidQuota
-		var applied *decimal.Decimal
-		if entry.CashFen > 0 {
-			fen := receiptProportionalFen(entry, plan.repaidQuota)
-			plan.walletFen -= fen
-			value := decimal.NewFromInt(fen)
-			applied = &value
-		}
-		plan.allocateQuota(events, plan.repaidQuota, applied)
-		return plan, nil
-	}
-
-	// One issued period occupies a contiguous part of the FIFO order. Opening
-	// debt and unissued usage are priced using the receipt's quota conversion.
-	cashReceipt := entry.CashFen > 0
-	quoteQuota, quoteFen := decimal.NewFromInt(entry.QuotaDelta), decimal.NewFromInt(entry.CashFen)
-	// Track fen with the original quota as the denominator. This lets older,
-	// unissued debt consume a fraction of a fen without taking a whole fen
-	// away from remaining debt or the wallet.
-	cashNumerator := quoteFen.Mul(quoteQuota)
-settlement:
-	for len(events) > 0 && ((!cashReceipt && plan.walletQuota > 0) || cashNumerator.IsPositive()) {
-		billID := events[0].BillID
-		var groupQuota int64
-		end := 0
-		for end < len(events) && events[end].BillID == billID {
-			groupQuota += events[end].RemainingQuota
-			end++
-		}
-		group := events[:end]
-		events = events[end:]
-		var bill CustomerBill
-		if billID != 0 {
-			if err := tx.Select("id", "cny_per_quota").Where("user_id = ?", user.Id).First(&bill, billID).Error; err != nil {
-				return nil, err
-			}
-		}
-		switch {
-		case !cashReceipt:
-			if err := plan.applyQuota(bill, group, groupQuota); err != nil {
-				return nil, err
-			}
-		case billID == 0:
-			available, _ := cashNumerator.QuoRem(quoteFen, 0)
-			quota, err := common.WalletQuotaFromDecimalStrict(decimal.Min(available, decimal.NewFromInt(groupQuota)))
-			if err != nil {
-				return nil, err
-			}
-			remaining := cashNumerator.Sub(quoteFen.Mul(decimal.NewFromInt(int64(quota))))
-			applied := cashNumerator.DivRound(quoteQuota, 0).Sub(remaining.DivRound(quoteQuota, 0))
-			if quota > 0 {
-				plan.allocateQuota(group, int64(quota), &applied)
-				plan.repaidQuota += int64(quota)
-			}
-			cashNumerator = remaining
-			if int64(quota) < groupQuota {
-				break settlement
-			}
-		default:
-			available, _ := cashNumerator.QuoRem(quoteQuota, 0)
-			if available.IsZero() {
-				break settlement
-			}
-			remaining, err := plan.applyCashToBill(bill, group, cashNumerator, quoteQuota, quoteFen, available)
-			if err != nil {
-				return nil, err
-			}
-			cashNumerator = remaining
-		}
-	}
-	if cashReceipt {
-		units, _ := cashNumerator.QuoRem(quoteFen, 0)
-		quota, err := common.WalletQuotaFromDecimalStrict(units)
-		if err != nil {
-			return nil, err
-		}
-		plan.walletQuota = int64(quota)
-		plan.walletFen = cashNumerator.DivRound(quoteQuota, 0).IntPart()
-	}
-	return plan, nil
-}
-
 func receiptProportionalFen(entry FundEntry, quota int64) int64 {
 	return decimal.NewFromInt(entry.CashFen).Mul(decimal.NewFromInt(quota)).
 		DivRound(decimal.NewFromInt(entry.QuotaDelta), 0).IntPart()
 }
 
-func (plan *customerBillCashPlan) applyQuota(bill CustomerBill, events []CustomerBillEvent, quota int64) error {
-	portion := min(quota, plan.walletQuota)
-	var applied *decimal.Decimal
-	if bill.Id > 0 {
-		rate, err := bill.currencyRate()
+// The account lock serializes applications with issuing bills and other receipts.
+// An issued bill uses one of its events to associate the receipt with that period.
+func applyCustomerBillReceipt(tx *gorm.DB, receipt FundEntry, before int64) error {
+	left := receipt.CashFen
+	if left <= 0 {
+		return nil
+	}
+	previous := make(map[int]CustomerBillAllocation)
+	if before > 0 {
+		var existing []CustomerBillAllocation
+		if err := tx.Where("fund_entry_id = ?", receipt.Id).Find(&existing).Error; err != nil {
+			return err
+		}
+		for _, application := range existing {
+			if application.AppliedFen != nil {
+				left -= *application.AppliedFen
+				previous[application.EventID] = application
+			}
+		}
+		if left <= 0 {
+			return nil
+		}
+	}
+	query := tx.Where("user_id = ?", receipt.UserId)
+	if before > 0 && receipt.BillCashEventCutoff == nil {
+		// Legacy receipts can be recovered long after intake. For new queued
+		// receipts, issuance drains pending payments under the account lock.
+		query = query.Where("issued_at <= ?", before)
+	}
+	var bills []CustomerBill
+	if err := query.Select("id", "last_event_id", "cny_per_quota").
+		Order(clause.OrderByColumn{Column: clause.Column{Name: "start"}}).Order("id ASC").Find(&bills).Error; err != nil {
+		return err
+	}
+	var applications []CustomerBillAllocation
+	if len(bills) > 0 {
+		ids := make([]int, len(bills))
+		for i, bill := range bills {
+			ids[i] = bill.Id
+		}
+		balances, err := customerBillCashBalances(tx, ids, before, receipt.BillCashEventCutoff)
 		if err != nil {
 			return err
 		}
-		beforeOffset, afterOffset := decimal.Zero, decimal.Zero
-		toApply := portion
-		for _, event := range events {
-			offset, err := event.cashRemainder()
+		for _, bill := range bills {
+			rate, err := bill.currencyRate()
 			if err != nil {
 				return err
 			}
-			beforeOffset = beforeOffset.Add(offset)
-			used := min(toApply, event.RemainingQuota)
-			if used < event.RemainingQuota {
-				afterOffset = afterOffset.Add(offset)
+			fen := decimal.Min(decimal.NewFromInt(left), balances[bill.Id].dueFen(rate)).IntPart()
+			if fen > 0 {
+				applications = append(applications, CustomerBillAllocation{EventID: bill.LastEventID, FundEntryID: receipt.Id, AppliedFen: &fen})
+				left -= fen
 			}
-			toApply -= used
-		}
-		before := customerBillPayableFen(rate, quota, beforeOffset)
-		after := customerBillPayableFen(rate, quota-portion, afterOffset)
-		if delta := before.Sub(after); delta.BigInt().IsInt64() {
-			applied = &delta
+			if left == 0 {
+				break
+			}
 		}
 	}
-	plan.allocateQuota(events, portion, applied)
-	plan.repaidQuota += portion
-	plan.walletQuota -= portion
-	return nil
+	// A receipt can also cover usage already incurred in a period awaiting issue.
+	// A remainder after all such usage stays unapplied.
+	if left > 0 {
+		if err := applyUnissuedBillReceipt(tx, receipt, before, left, &applications); err != nil {
+			return err
+		}
+	}
+	inserts := applications[:0]
+	for _, application := range applications {
+		existing, found := previous[application.EventID]
+		if !found {
+			inserts = append(inserts, application)
+			continue
+		}
+		if err := tx.Model(&existing).UpdateColumn("applied_fen", *existing.AppliedFen+*application.AppliedFen).Error; err != nil {
+			return err
+		}
+	}
+	if len(inserts) == 0 {
+		return nil
+	}
+	return tx.CreateInBatches(inserts, 200).Error
 }
 
-func (plan *customerBillCashPlan) applyCashToBill(
-	bill CustomerBill, events []CustomerBillEvent,
-	numerator, quoteQuota, quoteFen, available decimal.Decimal,
-) (decimal.Decimal, error) {
-	rate, err := bill.currencyRate()
-	if err != nil {
-		return decimal.Zero, err
-	}
-	rateFen := rate.Shift(2)
-	eventDue := make([]decimal.Decimal, len(events))
-	total := decimal.Zero
-	for i, event := range events {
-		offset, err := event.cashRemainder()
-		if err != nil {
-			return decimal.Zero, err
+func applyUnissuedBillReceipt(tx *gorm.DB, receipt FundEntry, before, left int64, applications *[]CustomerBillAllocation) error {
+	var from int64
+	var rate decimal.Decimal
+	for left > 0 {
+		query := tx.Model(&CustomerBillEvent{}).
+			Where("user_id = ? AND bill_id = 0 AND period_at > 0 AND period_at >= ?", receipt.UserId, from)
+		if receipt.BillCashEventCutoff != nil {
+			query = query.Where("id <= ?", *receipt.BillCashEventCutoff)
+		} else if before > 0 {
+			query = query.Where("occurred_at < ?", before)
 		}
-		eventDue[i] = rateFen.Mul(decimal.NewFromInt(event.RemainingQuota)).Add(offset)
-		total = total.Add(eventDue[i])
-	}
-	due := decimal.Max(decimal.NewFromInt(1), total.Round(0))
-	applied := decimal.Min(due, available)
-	full := applied.Equal(due)
-	cashLeft := applied
-	for i, event := range events {
-		if cashLeft.IsZero() && !full {
-			break
+		var earliest int64
+		if err := query.Select("COALESCE(MIN(period_at), 0)").Scan(&earliest).Error; err != nil || earliest == 0 {
+			return err
 		}
-		fen := decimal.Min(eventDue[i], cashLeft)
-		if full && i == len(events)-1 {
-			// The last charge absorbs the statement rounding difference.
-			fen = cashLeft
+		start := CustomerBillMonthStart(time.Unix(earliest, 0))
+		from = start.AddDate(0, 1, 0).Unix()
+		period := query.Where("period_at >= ? AND period_at < ?", start.Unix(), from)
+		var facts struct {
+			ID        int
+			Principal int64
 		}
-		remaining := int64(0)
-		offset := decimal.Zero
-		if !full && fen.LessThan(eventDue[i]) {
-			balance := eventDue[i].Sub(fen)
-			whole, fraction := balance.QuoRem(rateFen, 0)
-			if fraction.IsPositive() {
-				whole = whole.Add(decimal.NewFromInt(1))
-			}
-			units, err := common.WalletQuotaFromDecimalStrict(whole)
+		if err := period.Session(&gorm.Session{}).Select(
+			"MAX(id) AS id, COALESCE(SUM(credit_quota + wallet_debt_quota), 0) AS principal").Scan(&facts).Error; err != nil {
+			return err
+		}
+		if facts.Principal <= 0 {
+			continue
+		}
+		var balance customerBillCashBalance
+		if err := tx.Table("customer_bill_allocations AS a").Where("a.event_id IN (?)", period.Select("id")).
+			Select(customerBillAppliedSums).Scan(&balance).Error; err != nil {
+			return err
+		}
+		balance.Principal = facts.Principal
+		if rate.IsZero() {
+			var err error
+			rate, err = customerBillCNYPerQuota()
 			if err != nil {
-				return decimal.Zero, err
+				return err
 			}
-			remaining = int64(units)
-			offset = balance.Sub(rateFen.Mul(whole))
 		}
-		remainingCash := numerator.Sub(fen.Mul(quoteQuota))
-		beforeQuota, _ := numerator.QuoRem(quoteFen, 0)
-		afterQuota, _ := remainingCash.QuoRem(quoteFen, 0)
-		receiptQuota := beforeQuota.Sub(afterQuota).IntPart()
-		postedFen := applied.Sub(cashLeft).Add(fen).Round(0).Sub(applied.Sub(cashLeft).Round(0)).IntPart()
-		portion := event.RemainingQuota - remaining
-		plan.addAllocation(event, CustomerBillAllocation{EventID: event.Id, Quota: portion,
-			AppliedFen: &postedFen, ReceiptQuota: &receiptQuota, ReceiptFen: fen.String()})
-		if remaining > 0 {
-			if plan.eventOffsets == nil {
-				plan.eventOffsets = make(map[int]string)
-			}
-			plan.eventOffsets[event.Id] = offset.String()
-		}
-		plan.repaidQuota += portion
-		numerator = remainingCash
-		cashLeft = cashLeft.Sub(fen)
-	}
-	return numerator, nil
-}
-
-func (batch *customerBillAllocationBatch) allocateQuota(events []CustomerBillEvent, quota int64, applied *decimal.Decimal) int64 {
-	totalQuota := quota
-	for _, event := range events {
-		if quota == 0 {
-			break
-		}
-		portion := min(quota, event.RemainingQuota)
-		quota -= portion
-		allocation := CustomerBillAllocation{EventID: event.Id, Quota: portion}
-		if applied != nil {
-			prior, current := totalQuota-quota-portion, totalQuota-quota
-			fen := customerBillAllocationPortion(*applied, totalQuota, prior, current).IntPart()
-			allocation.AppliedFen = &fen
-		}
-		batch.addAllocation(event, allocation)
-	}
-	return quota
-}
-
-func (batch *customerBillAllocationBatch) addAllocation(event CustomerBillEvent, allocation CustomerBillAllocation) {
-	batch.allocations = append(batch.allocations, allocation)
-	if allocation.Quota == event.RemainingQuota {
-		batch.paidEvents = append(batch.paidEvents, event.Id)
-	} else if allocation.Quota > 0 {
-		if batch.remainders == nil {
-			batch.remainders = make(map[int]int64)
-		}
-		batch.remainders[event.Id] = event.RemainingQuota - allocation.Quota
-	}
-}
-
-// Difference of cumulative portions keeps split payments and reversals exact.
-func customerBillAllocationPortion(amount decimal.Decimal, total, prior, current int64) decimal.Decimal {
-	if total == 0 {
-		return amount
-	}
-	divisor := decimal.NewFromInt(total)
-	return amount.Mul(decimal.NewFromInt(current)).DivRound(divisor, 0).
-		Sub(amount.Mul(decimal.NewFromInt(prior)).DivRound(divisor, 0))
-}
-
-func (batch *customerBillAllocationBatch) persist(tx *gorm.DB, fundEntryID int) error {
-	for i := range batch.allocations {
-		batch.allocations[i].FundEntryID = fundEntryID
-	}
-	if len(batch.allocations) > 0 {
-		if err := tx.CreateInBatches(&batch.allocations, customerBillAllocationBatchSize).Error; err != nil {
-			return err
-		}
-	}
-	for ids := range slices.Chunk(batch.paidEvents, customerBillAllocationBatchSize) {
-		if err := tx.Model(&CustomerBillEvent{}).Where("id IN ?", ids).UpdateColumn("remaining_quota", 0).Error; err != nil {
-			return err
-		}
-	}
-	for id, remaining := range batch.remainders {
-		if err := tx.Model(&CustomerBillEvent{}).Where("id = ?", id).UpdateColumn("remaining_quota", remaining).Error; err != nil {
-			return err
-		}
-	}
-	for id, offset := range batch.eventOffsets {
-		if err := tx.Model(&CustomerBillEvent{}).Where("id = ?", id).UpdateColumn("cash_remainder_fen", offset).Error; err != nil {
-			return err
+		fen := decimal.Min(decimal.NewFromInt(left), balance.dueFen(rate)).IntPart()
+		if fen > 0 {
+			*applications = append(*applications, CustomerBillAllocation{EventID: facts.ID, FundEntryID: receipt.Id, AppliedFen: &fen})
+			left -= fen
 		}
 	}
 	return nil
 }
 
-func (allocation CustomerBillAllocation) refundableCash() (decimal.Decimal, decimal.Decimal, error) {
-	original, err := decimal.NewFromString(allocation.ReceiptFen)
-	if err != nil || allocation.ReturnedFen == "" {
-		return original, decimal.Zero, err
-	}
-	returned, err := decimal.NewFromString(allocation.ReturnedFen)
-	return original, returned, err
-}
-
-func (allocation CustomerBillAllocation) returnCash(tx *gorm.DB, original, prior, amount decimal.Decimal) (int64, error) {
-	if amount.IsZero() {
+func applyCustomerCreditRepayment(tx *gorm.DB, userID int, quota, before int64) (int64, error) {
+	if quota <= 0 {
 		return 0, nil
 	}
-	returned := prior.Add(amount)
-	entitlement := decimal.NewFromInt(*allocation.ReceiptQuota)
-	wallet := entitlement.Mul(returned).DivRound(original, 0).
-		Sub(entitlement.Mul(prior).DivRound(original, 0))
-	if err := tx.Model(&allocation).UpdateColumn("returned_fen", returned.String()).Error; err != nil {
+	query := tx.Where("user_id = ? AND remaining_quota > 0", userID)
+	if before > 0 {
+		query = query.Where("occurred_at < ?", before)
+	}
+	var events []CustomerBillEvent
+	if err := query.Select("id", "remaining_quota").Order("period_at ASC, id ASC").Find(&events).Error; err != nil {
 		return 0, err
 	}
-	return wallet.IntPart(), nil
-}
-
-// When a refund removes the remaining quota on a partially paid charge, it
-// also returns the cash that was already applied to the final fraction.
-func returnCustomerBillRemainder(tx *gorm.DB, charge CustomerBillEvent) (int64, error) {
-	offset, err := charge.cashRemainder()
-	if err != nil || !offset.IsNegative() {
-		return 0, err
-	}
-	var allocations []CustomerBillAllocation
-	if err := tx.Where("event_id = ? AND receipt_quota IS NOT NULL", charge.Id).Order("id DESC").Find(&allocations).Error; err != nil {
-		return 0, err
-	}
-	pending := offset.Neg()
-	var wallet int64
-	for _, allocation := range allocations {
-		original, returned, err := allocation.refundableCash()
-		if err != nil {
+	var applied int64
+	full := make([]int, 0, len(events))
+	for _, event := range events {
+		repaid := min(quota-applied, event.RemainingQuota)
+		if repaid == event.RemainingQuota {
+			full = append(full, event.Id)
+		} else if err := tx.Model(&event).UpdateColumn("remaining_quota", event.RemainingQuota-repaid).Error; err != nil {
 			return 0, err
 		}
-		portioned := decimal.Min(original.Sub(returned), pending)
-		restored, err := allocation.returnCash(tx, original, returned, portioned)
-		if err != nil {
-			return 0, err
-		}
-		wallet += restored
-		if wallet > common.MaxWalletQuota {
-			return 0, ErrWalletQuotaLimitExceeded
-		}
-		pending = pending.Sub(portioned)
-		if pending.IsZero() {
+		applied += repaid
+		if applied == quota {
 			break
 		}
 	}
-	if pending.IsPositive() {
-		return 0, ErrCustomerBillBalance
+	for ids := range slices.Chunk(full, 200) {
+		if err := tx.Model(&CustomerBillEvent{}).Where("id IN ?", ids).UpdateColumn("remaining_quota", 0).Error; err != nil {
+			return 0, err
+		}
 	}
-	return wallet, nil
+	return applied, nil
 }
 
-// A refund restores the receipt's wallet entitlement for paid usage. Unpaid
-// usage is reversed separately in quota. A cash payment smaller than one
-// quota is returned when the remaining usage it was applied to is canceled.
-func reverseCustomerBillCash(tx *gorm.DB, parent CustomerBillEvent, refunded, paid int64) (int64, error) {
-	var allocations []CustomerBillAllocation
-	if err := tx.Table("customer_bill_allocations AS a").Select("a.*").
-		Joins("JOIN customer_bill_events AS e ON e.id = a.event_id").
-		Where("e.user_id = ? AND (e.id = ? OR e.parent_id = ?)", parent.UserID, parent.Id, parent.Id).
-		Where("a.receipt_quota IS NOT NULL AND (a.returned_quota IS NULL OR a.returned_quota < a.quota)").
-		Order("a.id DESC").Scan(&allocations).Error; err != nil || len(allocations) == 0 {
-		return 0, err
+func syncWalletAfterAccountCommit(userID, walletDelta int, operation string) {
+	syncWalletQuotaCache(userID, walletDelta, operation)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := retryCustomerBillCashForUser(ctx, userID); err != nil {
+		common.SysError(fmt.Sprintf("customer %d bill cash application remains pending: %v", userID, err))
 	}
-	fullyRefunded := false
-	if slices.ContainsFunc(allocations, func(allocation CustomerBillAllocation) bool { return allocation.Quota == 0 }) {
-		var stillCharged int64
-		if err := tx.Model(&CustomerBillEvent{}).Where("user_id = ? AND (id = ? OR parent_id = ?)", parent.UserID, parent.Id, parent.Id).
-			Select("COALESCE(SUM(quota), 0)").Scan(&stillCharged).Error; err != nil {
-			return 0, err
-		}
-		fullyRefunded = refunded >= stillCharged
+}
+
+func retryCustomerBillCashForUser(ctx context.Context, userID int) error {
+	pending, err := hasPendingCustomerBillCash(pendingCustomerBillCash(DB.WithContext(ctx)).Where("user_id = ?", userID))
+	if err != nil || !pending {
+		return err
 	}
-	var adjustment int64
-	unreturnedByEvent := make(map[int]int64)
-	for _, allocation := range allocations {
-		unreturnedByEvent[allocation.EventID] += allocation.Quota
-		if allocation.ReturnedQuota != nil {
-			unreturnedByEvent[allocation.EventID] -= *allocation.ReturnedQuota
-		}
-	}
-	refundedByEvent := make(map[int]bool)
-	for _, allocation := range allocations {
-		var prior int64
-		if allocation.ReturnedQuota != nil {
-			prior = *allocation.ReturnedQuota
-		}
-		portion := min(paid, allocation.Quota-prior)
-		if portion == 0 {
-			continue
-		}
-		returned := prior + portion
-		original, priorCash, err := allocation.refundableCash()
+	return DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		query, err := creditUserForUpdate(tx, userID)
 		if err != nil {
-			return 0, err
+			return err
 		}
-		availableCash := original.Sub(priorCash)
-		cash := availableCash
-		if returned < allocation.Quota {
-			cash = decimal.Min(availableCash, availableCash.Mul(decimal.NewFromInt(portion)).
-				DivRound(decimal.NewFromInt(allocation.Quota-prior), 48))
+		var user User
+		if err := lockForUpdate(query).Select("id").Take(&user).Error; err != nil {
+			return err
 		}
-		restored, err := allocation.returnCash(tx, original, priorCash, cash)
-		if err != nil {
-			return 0, err
-		}
-		adjustment += restored - portion
-		if adjustment > common.MaxWalletQuota || adjustment < -common.MaxWalletQuota {
-			return 0, ErrWalletQuotaLimitExceeded
-		}
-		if err := tx.Model(&allocation).UpdateColumn("returned_quota", returned).Error; err != nil {
-			return 0, err
-		}
-		paid -= portion
-		unreturnedByEvent[allocation.EventID] -= portion
-		refundedByEvent[allocation.EventID] = true
+		return applyPendingCustomerBillCash(tx, userID)
+	})
+}
+
+// The account lock serializes processing and bill issuance. If allocation
+// fails, the pending markers and their applications roll back together.
+func applyPendingCustomerBillCash(tx *gorm.DB, userID int) error {
+	var receipts []FundEntry
+	if err := pendingCustomerBillCash(tx).Select("id", "user_id", "created_at", "cash_fen", "receipt_cash_fen", "bill_cash_event_cutoff").
+		Where("user_id = ?", userID).
+		Order("created_at ASC, id ASC").Find(&receipts).Error; err != nil {
+		return err
 	}
-	for _, allocation := range allocations {
-		if allocation.Quota != 0 || (!fullyRefunded && (!refundedByEvent[allocation.EventID] || unreturnedByEvent[allocation.EventID] > 0)) {
-			continue
+	for _, receipt := range receipts {
+		if receipt.ReceiptCashFen != nil {
+			receipt.CashFen = *receipt.ReceiptCashFen
 		}
-		original, priorCash, err := allocation.refundableCash()
-		if err != nil {
-			return 0, err
+		if err := applyCustomerBillReceipt(tx, receipt, receipt.CreatedAt); err != nil {
+			return err
 		}
-		restored, err := allocation.returnCash(tx, original, priorCash, original.Sub(priorCash))
-		if err != nil {
-			return 0, err
-		}
-		adjustment += restored
-		if adjustment > common.MaxWalletQuota {
-			return 0, ErrWalletQuotaLimitExceeded
-		}
-		if err := tx.Model(&allocation).UpdateColumn("returned_quota", 0).Error; err != nil {
-			return 0, err
+		if err := tx.Model(&receipt).UpdateColumn("bill_cash_pending", false).Error; err != nil {
+			return err
 		}
 	}
-	return adjustment, nil
+	return nil
+}
+
+func pendingCustomerBillCash(db *gorm.DB) *gorm.DB {
+	return db.Model(&FundEntry{}).Where("bill_cash_pending = ?", true)
+}
+
+func hasPendingCustomerBillCash(query *gorm.DB) (bool, error) {
+	var receipt FundEntry
+	err := query.Select("id").Limit(1).Find(&receipt).Error
+	return receipt.Id != 0, err
+}
+
+func HasPendingCustomerBillCash() (bool, error) {
+	return hasPendingCustomerBillCash(pendingCustomerBillCash(DB))
+}
+
+// RetryPendingCustomerBillCash only touches accounts with a posted receipt
+// awaiting allocation. A failing account does not delay the other accounts.
+func RetryPendingCustomerBillCash(ctx context.Context) error {
+	db := DB.WithContext(ctx)
+	pendingUsers := pendingCustomerBillCash(db).Distinct("user_id")
+	var users []User
+	var failed error
+	result := db.Select("id").Where("id IN (?)", pendingUsers).FindInBatches(&users, 200, func(_ *gorm.DB, _ int) error {
+		for _, user := range users {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := retryCustomerBillCashForUser(ctx, user.Id); err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+				failed = errors.Join(failed, fmt.Errorf("customer %d: %w", user.Id, err))
+			}
+		}
+		return nil
+	})
+	return errors.Join(failed, result.Error)
 }

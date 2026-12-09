@@ -18,20 +18,18 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { describe, expect, it } from 'vitest'
 
-import { billingDates, formatBillCNY } from '../format'
+import { billDate, formatBillCNY } from '../format'
 
-describe('customer billing amounts and default dates', () => {
+describe('customer billing amounts and dates', () => {
   it('rounds the final currency amount half up without binary floating-point drift', () => {
     expect(formatBillCNY('1005', '0.001')).toBe('¥1.01')
     expect(formatBillCNY('-1005', '0.001')).toBe('-¥1.01')
     expect(formatBillCNY('24', '0.000001', 6)).toBe('¥0.000024')
   })
 
-  it('defaults to completed days in Beijing time across month boundaries', () => {
-    expect(billingDates(new Date('2026-12-31T16:00:00Z'))).toEqual({
-      start_date: '2026-12-01',
-      end_date: '2026-12-31',
-      due_date: '2027-01-31',
-    })
+  it('shows billing dates in Beijing time across month boundaries', () => {
+    expect(billDate(Date.parse('2026-12-31T16:00:00Z') / 1000)).toBe(
+      '2027-01-01'
+    )
   })
 })

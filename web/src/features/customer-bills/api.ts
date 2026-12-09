@@ -21,12 +21,6 @@ import { requireServerSuccess } from '@/lib/server-error-message'
 
 type Quota = string | number
 
-export type BillDates = {
-  start_date: string
-  end_date: string
-  due_date: string
-}
-
 export type BillLine = {
   model_name: string
   requests: number
@@ -60,11 +54,11 @@ export type CustomerBill = {
   outstanding_quota: Quota
   outstanding_cny: string
   payments_pending: boolean
+  carried_debt_quota?: Quota
   totals: BillLine
 }
 
 export type CustomerBillDetail = CustomerBill & {
-  revision?: string
   lines: BillLine[]
   repaid_quota: Quota
   due_at_issue_cny: string
@@ -83,11 +77,6 @@ export type CustomerBillDetail = CustomerBill & {
   }[]
 }
 
-export type IssuedBillPeriod = Pick<
-  CustomerBill,
-  'id' | 'number' | 'start' | 'end'
->
-
 export type BillingStatus = {
   started_at: number
   historical_outstanding_quota: Quota
@@ -98,18 +87,16 @@ export type BillingStatus = {
   cny_per_quota: string
 }
 
-type BillPage = { items: CustomerBill[]; total: number }
+type BillPage = {
+  items: CustomerBill[]
+  total: number
+  status?: BillingStatus
+}
 
 export const BILL_PAGE_SIZE = 10
 
 function customerBillURL(userID: number): string {
   return `/api/customer-bills/users/${userID}`
-}
-
-export async function getBillingStatus(userID: number): Promise<BillingStatus> {
-  const response = await api.get(`${customerBillURL(userID)}/status`)
-  requireServerSuccess(response.data)
-  return response.data.data
 }
 
 export async function listBills(
@@ -129,20 +116,6 @@ export async function getBill(
   billID: number
 ): Promise<CustomerBillDetail> {
   const response = await api.get(`${customerBillURL(userID)}/${billID}`)
-  requireServerSuccess(response.data)
-  return response.data.data
-}
-
-export async function buildBill(
-  userID: number,
-  dates: BillDates,
-  preview: boolean,
-  revision?: string
-): Promise<CustomerBillDetail> {
-  const response = await api.post(
-    `${customerBillURL(userID)}${preview ? '/preview' : '/'}`,
-    { ...dates, revision }
-  )
   requireServerSuccess(response.data)
   return response.data.data
 }

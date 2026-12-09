@@ -211,16 +211,16 @@ func (order *TopUp) complete(tx *gorm.DB, updates map[string]any) (quota, repaid
 		}
 		cashFen = fen.Int64()
 	}
-	settled, err := ApplyCashInflowTx(tx, FundEntry{
+	result, err := applyCashInflowTx(tx, FundEntry{
 		UserId: order.UserId, QuotaDelta: int64(quota), CashFen: cashFen,
 		Source: FundSourceOnlinePay, RefType: FundRefTopUp, RefId: order.TradeNo, Remark: order.PaymentMethod,
-	}, updates)
+	}, updates, nil)
 	if err != nil {
 		return 0, 0, err
 	}
 	order.CompleteTime = common.GetTimestamp()
 	order.Status = common.TopUpStatusSuccess
-	return quota, int(settled), tx.Save(order).Error
+	return int(result.CreditRepaid + result.WalletAdded), int(result.CreditRepaid), tx.Save(order).Error
 }
 
 func topUpCreditMessage(message *common.Message, quota, repaid int) *common.Message {
@@ -272,7 +272,7 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (
 	if alreadyDone {
 		return true, nil
 	}
-	syncWalletQuotaCache(topUp.UserId, quotaToAdd-repaid, common.LogText("epay topup"))
+	syncWalletAfterAccountCommit(topUp.UserId, quotaToAdd-repaid, common.LogText("epay topup"))
 
 	common.SysLog(common.LogText("Epay top-up succeeded trade_no=%s user_id=%d quota_to_add=%d money=%.2f", topUp.TradeNo, topUp.UserId, quotaToAdd, topUp.Money))
 	message := common.NewMessage("Online top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%f", topUp.Money)})
@@ -316,7 +316,7 @@ func Recharge(referenceId string, customerId string, callerIp string) (err error
 	if quota == 0 {
 		return nil
 	}
-	syncWalletQuotaCache(topUp.UserId, quota-repaid, common.LogText("stripe topup"))
+	syncWalletAfterAccountCommit(topUp.UserId, quota-repaid, common.LogText("stripe topup"))
 
 	message := common.NewMessage("Online top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"quota": logger.FormatQuota(quota), "amount": topUp.Amount})
 	RecordTopupLog(topUp.UserId, topUpCreditMessage(message, quota, repaid), callerIp, topUp.PaymentMethod, PaymentMethodStripe)
@@ -525,10 +525,10 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 	}
 
 	// 事务外记录日志，避免阻塞
-	if quotaToAdd == 0 {
+	if userId == 0 {
 		return nil
 	}
-	syncWalletQuotaCache(userId, quotaToAdd-repaid, common.LogText("manual topup"))
+	syncWalletAfterAccountCommit(userId, quotaToAdd-repaid, common.LogText("manual topup"))
 	message := common.NewMessage("Administrator completed the order, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%f", payMoney)})
 	RecordTopupLog(userId, topUpCreditMessage(message, quotaToAdd, repaid), callerIp, paymentMethod, "admin")
 	return nil
@@ -587,7 +587,7 @@ func RechargeCreem(referenceId string, customerEmail string, customerName string
 	if quota == 0 {
 		return nil
 	}
-	syncWalletQuotaCache(topUp.UserId, quota-repaid, common.LogText("creem topup"))
+	syncWalletAfterAccountCommit(topUp.UserId, quota-repaid, common.LogText("creem topup"))
 
 	message := common.NewMessage("{{provider}} top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"provider": "Creem", "quota": quota, "amount": fmt.Sprintf("%.2f", topUp.Money)})
 	RecordTopupLog(topUp.UserId, topUpCreditMessage(message, quota, repaid), callerIp, topUp.PaymentMethod, PaymentMethodCreem)
@@ -629,7 +629,7 @@ func RechargeWaffo(tradeNo string, callerIp string) (err error) {
 		common.SysError(common.LogText("waffo topup failed: %s", err.Error()))
 		return errors.New("top-up failed")
 	}
-	syncWalletQuotaCache(topUp.UserId, quotaToAdd-repaid, common.LogText("waffo topup"))
+	syncWalletAfterAccountCommit(topUp.UserId, quotaToAdd-repaid, common.LogText("waffo topup"))
 
 	if quotaToAdd > 0 {
 		message := common.NewMessage("{{provider}} top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"provider": "Waffo", "quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%.2f", topUp.Money)})
@@ -673,7 +673,7 @@ func RechargeWaffoPancake(tradeNo string) (err error) {
 		common.SysError(common.LogText("waffo pancake topup failed: %s", err.Error()))
 		return errors.New("top-up failed")
 	}
-	syncWalletQuotaCache(topUp.UserId, quotaToAdd-repaid, common.LogText("waffo pancake topup"))
+	syncWalletAfterAccountCommit(topUp.UserId, quotaToAdd-repaid, common.LogText("waffo pancake topup"))
 
 	if quotaToAdd > 0 {
 		message := common.NewMessage("{{provider}} top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"provider": "Waffo Pancake", "quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%.2f", topUp.Money)})

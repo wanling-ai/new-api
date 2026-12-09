@@ -438,7 +438,7 @@ func settleTextQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, billing
 	return settlement
 }
 
-func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent []*common.Message) {
+func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.Usage, extraContent []*common.Message, imageCount ...int) {
 	originUsage := usage
 	billingUsage := effectiveBillingUsage(usage)
 	if usage == nil {
@@ -482,7 +482,26 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		model.UpdateChannelUsedQuota(relayInfo.ChannelId, summary.Quota)
 	}
 
-	if err := SettleBilling(ctx, relayInfo, summary.Quota); err != nil {
+	var billUsage []model.CustomerBillUsage
+	if summary.hasBillableUsage() {
+		cacheWrite := cacheWriteTokensTotal(summary)
+		input := summary.PromptTokens
+		if summary.IsClaudeUsageSemantic || isLegacyClaudeDerivedOpenAIUsage(relayInfo, billingUsage) {
+			input += summary.CacheTokens + cacheWrite
+		}
+		if billingUsage != nil && billingUsage.UsageSource != "" && billingUsage.InputTokens > 0 && !summary.IsClaudeUsageSemantic {
+			input = billingUsage.InputTokens
+		}
+		var images int64
+		if len(imageCount) > 0 {
+			images = int64(imageCount[0])
+		} else if tieredResult != nil && tieredResult.ImageCount != nil {
+			images = int64(*tieredResult.ImageCount)
+		}
+		billUsage = append(billUsage, model.CustomerBillUsage{ModelName: summary.ModelName, InputTokens: int64(max(input, 0)),
+			OutputTokens: int64(summary.CompletionTokens), CacheRead: int64(summary.CacheTokens), CacheWrite: int64(cacheWrite), Images: images})
+	}
+	if err := SettleBilling(ctx, relayInfo, summary.Quota, billUsage...); err != nil {
 		logger.LogError(ctx, common.LogText("error settling billing: %s", err.Error()))
 	}
 

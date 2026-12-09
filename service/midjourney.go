@@ -22,11 +22,7 @@ import (
 )
 
 func CovertMjpActionToModelName(mjAction string) string {
-	modelName := "mj_" + strings.ToLower(mjAction)
-	if mjAction == constant.MjActionSwapFace {
-		modelName = "swap_face"
-	}
-	return modelName
+	return model.MidjourneyBillingModelName(mjAction)
 }
 
 // PrepareMidjourneyTaskBilling sets the durable refund marker before the task is inserted.

@@ -71,6 +71,28 @@ func creditSession(t *testing.T, userID, amount int) (*gin.Context, *BillingSess
 	return c, session
 }
 
+func TestCustomerBillRecordsCompletedWalletSettlementOnceWhenEstimateMatches(t *testing.T) {
+	truncate(t)
+	const userID = 9547
+	seedUser(t, userID, 30)
+	require.NoError(t, model.SetUserCreditLimit(userID, 100))
+	c, session := creditSession(t, userID, 70)
+	c.Set(common.RequestIdKey, "statement-actual-equals-estimate")
+	info := session.relayInfo
+	info.OriginModelName = "test-model"
+	info.Billing = session
+	for range 2 {
+		require.NoError(t, SettleBilling(c, info, 70))
+	}
+	var events []model.CustomerBillEvent
+	require.NoError(t, model.DB.Where("user_id = ? AND period_at > 0", userID).Find(&events).Error)
+	require.Len(t, events, 1)
+	require.Equal(t, "test-model", events[0].ModelName)
+	require.Equal(t, "statement-actual-equals-estimate", events[0].Reference)
+	require.EqualValues(t, 70, events[0].Quota)
+	require.EqualValues(t, 40, events[0].CreditQuota)
+}
+
 func TestCreditSettlementFollowsForkWithPendingRequests(t *testing.T) {
 	truncate(t)
 	const userID = 9541
@@ -171,9 +193,6 @@ func TestTimedOutCreditTaskKeepsRefundRetryable(t *testing.T) {
 	const userID = 9543
 	seedUser(t, userID, 0)
 	require.NoError(t, model.SetUserCreditLimit(userID, 100))
-	credit, err := model.ChargeLegacyWallet(userID, 30)
-	require.NoError(t, err)
-	require.Equal(t, 30, credit)
 	oldTimeout := constant.TaskTimeoutMinutes
 	constant.TaskTimeoutMinutes = 2
 	t.Cleanup(func() { constant.TaskTimeoutMinutes = oldTimeout })
@@ -182,8 +201,8 @@ func TestTimedOutCreditTaskKeepsRefundRetryable(t *testing.T) {
 	task.TaskID = "retry-timeout-refund"
 	task.Status = model.TaskStatusInProgress
 	task.SubmitTime = time.Now().Add(-3 * time.Minute).Unix()
-	task.PrivateData.CreditConsumed = credit
-	require.NoError(t, model.DB.Create(task).Error)
+	require.NoError(t, task.InsertWithWalletSettlement(t.Context(), 0, 0, ""))
+	require.Equal(t, 30, task.PrivateData.CreditConsumed)
 
 	require.NoError(t, model.DB.Exec(`CREATE TRIGGER test_fail_credit_refund BEFORE UPDATE OF credit_used ON users
 		WHEN NEW.credit_used < OLD.credit_used BEGIN SELECT RAISE(ABORT, 'credit refund failed'); END`).Error)

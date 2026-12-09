@@ -692,7 +692,8 @@ func TestExecuteTaskSubmissionRefundsWhenFinalReserveFails(t *testing.T) {
 }
 
 func TestCreditStreamDisconnectAfterAcceptancePersistsTaskAndCharge(t *testing.T) {
-	db, dialect := openTaskDialectDatabase(t, &model.Task{}, &model.User{}, &model.Channel{}, &model.Token{}, &model.Log{})
+	db, dialect := openTaskDialectDatabase(t, &model.Task{}, &model.User{}, &model.Channel{}, &model.Token{}, &model.Log{},
+		&model.FundEntry{}, &model.CustomerBillEvent{})
 	oldDB, oldLogDB := model.DB, model.LOG_DB
 	model.DB, model.LOG_DB = db, db
 	oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
@@ -743,4 +744,8 @@ func TestCreditStreamDisconnectAfterAcceptancePersistsTaskAndCharge(t *testing.T
 	require.NoError(t, db.Where("user_id = ? AND type = ?", user.Id, model.LogTypeConsume).Take(&log).Error)
 	require.Equal(t, 130, log.Quota)
 	require.Equal(t, 100, log.CreditConsumed)
+	var usage model.CustomerBillEvent
+	require.NoError(t, db.Where("user_id = ? AND kind = ?", user.Id, "charge").Take(&usage).Error)
+	require.EqualValues(t, 130, usage.Quota)
+	require.EqualValues(t, 100, usage.RemainingQuota)
 }

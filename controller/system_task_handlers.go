@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -23,6 +24,73 @@ func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(midjourneyPollHandler{})
 	service.RegisterSystemTaskHandler(asyncTaskPollHandler{})
 	service.RegisterSystemTaskHandler(systemTaskCleanupHandler{})
+	service.RegisterSystemTaskHandler(monthlyCustomerBillHandler{})
+	service.RegisterSystemTaskHandler(customerBillCashHandler{})
+}
+
+type monthlyCustomerBillHandler struct{}
+
+type monthlyCustomerBillResult struct {
+	IssuedCount            int  `json:"issued_count"`
+	CheckedUnbilledPeriods bool `json:"checked_unbilled_periods"`
+}
+
+func (monthlyCustomerBillHandler) Type() string { return model.SystemTaskTypeCustomerBill }
+
+func (monthlyCustomerBillHandler) Enabled() bool { return true }
+
+func (monthlyCustomerBillHandler) Interval() time.Duration { return time.Hour }
+
+func (monthlyCustomerBillHandler) NewPayload() any { return nil }
+
+func (h monthlyCustomerBillHandler) ShouldScheduleAt(now time.Time, latest *model.SystemTask) bool {
+	if latest == nil || latest.CreatedAt < model.CustomerBillMonthStart(now).Unix() {
+		return true
+	}
+	switch latest.Status {
+	case model.SystemTaskStatusSucceeded:
+		// A run from before the catch-up change does not cover earlier gaps.
+		var result monthlyCustomerBillResult
+		return common.UnmarshalJsonStr(latest.Result, &result) != nil || !result.CheckedUnbilledPeriods
+	case model.SystemTaskStatusFailed:
+		return now.Sub(time.Unix(latest.UpdatedAt, 0)) >= h.Interval()
+	default:
+		return false
+	}
+}
+
+func (monthlyCustomerBillHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	issued, err := model.IssueMonthlyCustomerBills(ctx, time.Now())
+	status := model.SystemTaskStatusSucceeded
+	if err != nil {
+		status = model.SystemTaskStatusFailed
+	}
+	finishSystemTaskHandler(task, runnerID, status, monthlyCustomerBillResult{IssuedCount: issued, CheckedUnbilledPeriods: err == nil}, err)
+}
+
+type customerBillCashHandler struct{}
+
+func (customerBillCashHandler) Type() string { return model.SystemTaskTypeBillCash }
+
+func (customerBillCashHandler) Enabled() bool {
+	pending, err := model.HasPendingCustomerBillCash()
+	if err != nil {
+		common.SysError(fmt.Sprintf("failed to check for pending bill cash: %v", err))
+	}
+	return pending
+}
+
+func (customerBillCashHandler) Interval() time.Duration { return time.Minute }
+
+func (customerBillCashHandler) NewPayload() any { return nil }
+
+func (customerBillCashHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	err := model.RetryPendingCustomerBillCash(ctx)
+	status := model.SystemTaskStatusSucceeded
+	if err != nil {
+		status = model.SystemTaskStatusFailed
+	}
+	finishSystemTaskHandler(task, runnerID, status, nil, err)
 }
 
 // systemTaskCleanupHandler deletes, once a day, the finished system tasks

@@ -217,7 +217,11 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 		model.UpdateChannelUsedQuota(relayInfo.ChannelId, quota)
 	}
 
-	if err := SettleBilling(ctx, relayInfo, quota); err != nil {
+	var billUsage []model.CustomerBillUsage
+	if totalTokens > 0 {
+		billUsage = append(billUsage, model.CustomerBillUsage{InputTokens: int64(usage.InputTokens), OutputTokens: int64(usage.OutputTokens)})
+	}
+	if err := SettleBilling(ctx, relayInfo, quota, billUsage...); err != nil {
 		logger.LogError(ctx, common.LogText("error settling billing: %s", err.Error()))
 	}
 
@@ -364,7 +368,11 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 		model.UpdateChannelUsedQuota(relayInfo.ChannelId, quota)
 	}
 
-	if err := SettleBilling(ctx, relayInfo, quota); err != nil {
+	var billUsage []model.CustomerBillUsage
+	if totalTokens > 0 || fixedPriceBilling {
+		billUsage = append(billUsage, model.CustomerBillUsage{InputTokens: int64(usage.PromptTokens), OutputTokens: int64(usage.CompletionTokens)})
+	}
+	if err := SettleBilling(ctx, relayInfo, quota, billUsage...); err != nil {
 		logger.LogError(ctx, common.LogText("error settling billing: %s", err.Error()))
 	}
 
@@ -420,6 +428,10 @@ func PreConsumeTokenQuota(relayInfo *relaycommon.RelayInfo, quota int) error {
 // PostConsumeQuota posts charges or adjustments after delivery. The earlier
 // authorization limit does not erase a charge already incurred.
 func PostConsumeQuota(relayInfo *relaycommon.RelayInfo, quota int, preConsumedQuota int, sendEmail bool) error {
+	return postConsumeQuota(relayInfo, quota, preConsumedQuota, sendEmail, nil)
+}
+
+func postConsumeQuota(relayInfo *relaycommon.RelayInfo, quota int, preConsumedQuota int, sendEmail bool, usage *model.CustomerBillUsage) error {
 	var err error
 
 	// 1) Consume from wallet quota OR subscription item
@@ -438,7 +450,11 @@ func PostConsumeQuota(relayInfo *relaycommon.RelayInfo, quota int, preConsumedQu
 		// Wallet
 		if quota > 0 {
 			var credit int
-			credit, err = model.ChargeLegacyWalletForced(relayInfo.UserId, quota)
+			if usage == nil {
+				credit, err = model.ChargeLegacyWalletForced(relayInfo.UserId, quota)
+			} else {
+				credit, err = model.ChargeLegacyWalletWithUsage(relayInfo.UserId, quota, *usage)
+			}
 			relayInfo.CreditConsumed += credit
 		} else {
 			err = model.IncreaseUserQuota(relayInfo.UserId, -quota, false)

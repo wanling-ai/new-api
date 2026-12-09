@@ -72,6 +72,7 @@ func setupManageUserTestDB(t *testing.T) *gorm.DB {
 		}
 	})
 	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.CasbinRule{}, &model.AuthzRole{}, &model.AuthFlow{}, &model.TwoFA{}, &model.PasskeyCredential{}, &model.UserAccessToken{}))
+	require.NoError(t, db.AutoMigrate(&model.FundEntry{}, &model.CustomerBill{}, &model.CustomerBillEvent{}, &model.CustomerBillAllocation{}))
 	require.NoError(t, logDB.AutoMigrate(&model.Log{}, &model.AuditLog{}))
 	versionQuery := "SELECT version()"
 	if dialect == "sqlite" {
@@ -751,7 +752,14 @@ func TestEnterpriseCreditGrantPurchaseAndFailedTask(t *testing.T) {
 	}
 	require.False(t, grant(common.RoleCommonUser, 1000, "CR-1"))
 	require.False(t, grant(common.RoleAdminUser, 1000, " "))
+	require.NoError(t, db.First(&customer, customer.Id).Error)
+	require.Zero(t, customer.CustomerBillingStartedAt)
 	require.True(t, grant(common.RoleAdminUser, 1000, "CR-1"))
+	require.NoError(t, db.First(&customer, customer.Id).Error)
+	require.Positive(t, customer.CustomerBillingStartedAt)
+	var opening model.CustomerBillEvent
+	require.NoError(t, db.Where("user_id = ? AND kind = ?", customer.Id, "opening").First(&opening).Error)
+	require.Equal(t, customer.CustomerBillingStartedAt, opening.OccurredAt)
 	// Route two independent, individually limited API keys to the same wallet.
 	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/tasks", nil)
@@ -790,6 +798,9 @@ func TestEnterpriseCreditGrantPurchaseAndFailedTask(t *testing.T) {
 	// delivered, converting only the credit covered by the account limit.
 	require.NoError(t, service.SettleBilling(ctx, info, 1350))
 	check(-150, 1000, 0)
+	var usage model.CustomerBillEvent
+	require.NoError(t, db.Where("user_id = ? AND kind = ?", customer.Id, "charge").First(&usage).Error)
+	require.EqualValues(t, 1350, usage.Quota)
 	require.EqualValues(t, 1000, info.CreditConsumed)
 	_, err = bill("after-overdraft", 1, &second)
 	require.Error(t, err)

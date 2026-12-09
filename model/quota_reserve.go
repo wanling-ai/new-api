@@ -126,7 +126,7 @@ func TryReserveUserQuota(id int, quota int) (bool, error) {
 	}
 	result := DB.Model(&User{}).
 		Where("id = ? AND quota - ? >= -CASE WHEN credit_limit > credit_used THEN credit_limit - credit_used ELSE 0 END", id, quota).
-		Update("quota", gorm.Expr("quota - ?", quota))
+		Updates(walletReservationDelta(quota))
 	if result.Error != nil {
 		return false, result.Error
 	}
@@ -136,6 +136,26 @@ func TryReserveUserQuota(id int, quota int) (bool, error) {
 	}
 	syncWalletQuotaCache(id, -quota, "wallet precharge")
 	return true, nil
+}
+
+// ReserveDeliveredUserQuota adds a reservation after the upstream has incurred
+// the charge. The final settlement still accounts for the actual debit.
+func ReserveDeliveredUserQuota(id, quota int) error {
+	if quota < 0 {
+		return errors.New("quota cannot be negative")
+	}
+	if err := DB.Model(&User{}).Where("id = ?", id).Updates(walletReservationDelta(quota)).Error; err != nil {
+		return err
+	}
+	syncWalletQuotaCache(id, -quota, "wallet precharge")
+	return nil
+}
+
+func walletReservationDelta(quota int) map[string]any {
+	return map[string]any{
+		"quota":                 gorm.Expr("quota - ?", quota),
+		"wallet_reserved_quota": gorm.Expr("wallet_reserved_quota + ?", quota),
+	}
 }
 
 // TryReserveTokenQuota atomically checks and deducts a token quota. Unlimited

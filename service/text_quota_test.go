@@ -2112,7 +2112,7 @@ func TestMidjourneyRefundAfterPartialCreditRepayment(t *testing.T) {
 	model.DB, model.LOG_DB = db, db
 	common.SetDatabaseTypes(dialect, dialect)
 	t.Cleanup(func() { model.DB, model.LOG_DB = oldDB, oldLog; common.SetDatabaseTypes(oldMainType, oldLogType) })
-	tables := []any{&model.User{}, &model.Token{}, &model.Channel{}, &model.Midjourney{}, &model.Log{}, &model.TopUp{}, &model.FundEntry{}}
+	tables := []any{&model.User{}, &model.Token{}, &model.Channel{}, &model.Midjourney{}, &model.Log{}, &model.TopUp{}, &model.FundEntry{}, &model.CustomerBill{}, &model.CustomerBillEvent{}, &model.CustomerBillAllocation{}}
 	require.NoError(t, db.AutoMigrate(tables...))
 	t.Cleanup(func() { require.NoError(t, db.Migrator().DropTable(tables...)) })
 	var version string

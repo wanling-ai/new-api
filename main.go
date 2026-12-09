@@ -336,6 +336,9 @@ func InitResources() error {
 
 	// Initialize SQL Database
 	err = model.InitDB()
+	if err == nil && !common.IsMasterNode {
+		err = model.CheckCustomerBillingSchema(model.DB)
+	}
 	if err != nil {
 		common.FatalLog(common.LogText("failed to initialize database: %s", err.Error()))
 		return err

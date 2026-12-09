@@ -340,6 +340,12 @@ func SetApiRouter(router *gin.Engine) {
 		logRoute.GET("/self/export", middleware.UserAuth(), controller.ExportUserLogs)
 		logRoute.GET("/self/search", middleware.UserAuth(), middleware.SearchRateLimit(), controller.SearchUserLogs)
 
+		customerBillRoute := apiRouter.Group("/customer-bills/users/:id", middleware.DisableCache(), middleware.AdminAuth())
+		customerBillRoute.GET("/status", controller.GetCustomerBillingStatus)
+		customerBillRoute.GET("/", controller.ListCustomerBills)
+		customerBillRoute.GET("/:bill_id", controller.GetCustomerBill)
+		customerBillRoute.GET("/:bill_id/export", controller.ExportCustomerBill)
+
 		systemTaskRoute := apiRouter.Group("/system-task")
 		systemTaskRoute.Use(middleware.RootAuth())
 		{

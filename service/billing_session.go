@@ -46,6 +46,10 @@ type BillingSession struct {
 // 资金来源和令牌额度分两步提交：若资金来源已提交但令牌调整失败，
 // 会标记 fundingSettled 防止 Refund 对已提交的资金来源执行退款。
 func (s *BillingSession) Settle(actualQuota int) error {
+	return s.settle(actualQuota, nil)
+}
+
+func (s *BillingSession) settle(actualQuota int, usage *model.CustomerBillUsage) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.fundingErr != nil {
@@ -58,7 +62,13 @@ func (s *BillingSession) Settle(actualQuota int) error {
 	if !s.fundingSettled {
 		wallet, isWallet := s.funding.(*WalletFunding)
 		if delta != 0 || isWallet {
-			if err := s.funding.Settle(delta); err != nil {
+			var err error
+			if isWallet && usage != nil {
+				err = wallet.settle(delta, *usage)
+			} else {
+				err = s.funding.Settle(delta)
+			}
+			if err != nil {
 				if errors.Is(err, model.ErrWalletCommitUncertain) {
 					s.fundingErr = err
 				}

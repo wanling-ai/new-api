@@ -1,6 +1,7 @@
 package model
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"net/url"
@@ -322,6 +323,32 @@ func is64BitIntegerType(dbType common.DatabaseType, dataType string) bool {
 	}
 }
 
+// CheckCustomerBillingSchema ensures a replica can serve wallet and task requests
+// after the master has applied the customer billing migrations.
+func CheckCustomerBillingSchema(db *gorm.DB) error {
+	migrator := db.Migrator()
+	if !migrator.HasColumn(&User{}, "CustomerBillingStartedAt") ||
+		!migrator.HasColumn(&User{}, "WalletReservedQuota") ||
+		!migrator.HasColumn(&FundEntry{}, "ReceiptID") ||
+		!migrator.HasColumn(&FundEntry{}, "ReceiptCashFen") ||
+		!migrator.HasColumn(&FundEntry{}, "CreditAttributionComplete") ||
+		!migrator.HasColumn(&FundEntry{}, "BillCashPending") ||
+		!migrator.HasColumn(&FundEntry{}, "BillCashEventCutoff") ||
+		!migrator.HasColumn(&Midjourney{}, "CustomerBillLocalReference") ||
+		!migrator.HasColumn(&CustomerBillEvent{}, "OpeningFundEntryID") ||
+		!migrator.HasColumn(&CustomerBillEvent{}, "WalletDebtQuota") ||
+		!migrator.HasColumn(&CustomerBill{}, "RepaidAtIssueCNY") ||
+		!migrator.HasColumn(&CustomerBill{}, "OriginalDueFen") ||
+		!migrator.HasColumn(&CustomerBill{}, "OriginalWalletDueQuota") ||
+		!migrator.HasColumn(&CustomerBill{}, "MonthlyPeriod") ||
+		!migrator.HasColumn(&CustomerBill{}, "CarriedDebtQuota") ||
+		!migrator.HasColumn(&CustomerBill{}, "CarryFundEntryCutoff") ||
+		!migrator.HasColumn(&CustomerBillAllocation{}, "AppliedFen") {
+		return errors.New("customer billing schema is missing; complete the master node migration before starting this node")
+	}
+	return nil
+}
+
 func migrateDB() error {
 	if err := migrateTokenKeyUniqueness(DB); err != nil {
 		return err
@@ -355,6 +382,9 @@ func migrateDB() error {
 		&Midjourney{},
 		&TopUp{},
 		&FundEntry{},
+		&CustomerBill{},
+		&CustomerBillEvent{},
+		&CustomerBillAllocation{},
 		&QuotaData{},
 		&Task{},
 		&TaskPlugin{},

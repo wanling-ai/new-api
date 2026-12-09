@@ -55,6 +55,9 @@ func TestMain(m *testing.M) {
 		&Ability{},
 		&TopUp{},
 		&FundEntry{},
+		&CustomerBill{},
+		&CustomerBillEvent{},
+		&CustomerBillAllocation{},
 		&SubscriptionPlan{},
 		&SubscriptionOrder{},
 		&UserSubscription{},
@@ -74,6 +77,9 @@ func TestMain(m *testing.M) {
 func truncateTables(t *testing.T) {
 	t.Helper()
 	t.Cleanup(func() {
+		DB.Exec("DELETE FROM customer_bill_allocations")
+		DB.Exec("DELETE FROM customer_bill_events")
+		DB.Exec("DELETE FROM customer_bills")
 		DB.Exec("DELETE FROM tasks")
 		DB.Exec("DELETE FROM fund_entries")
 		DB.Exec("DELETE FROM auth_flows")

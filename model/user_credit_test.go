@@ -1,8 +1,10 @@
 package model
 
 import (
+	"fmt"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/glebarez/sqlite"
@@ -313,15 +315,75 @@ func TestReserveWalletSharesCashAndRemainingCredit(t *testing.T) {
 
 	credit, err := SettleWalletQuota(id, 4000, 2000)
 	require.NoError(t, err)
-	require.Equal(t, 2000, credit)
+	require.Equal(t, 1000, credit)
 	credit, err = SettleWalletQuota(id, 1000, 0)
 	require.NoError(t, err)
 	require.Zero(t, credit)
 	balance, err = GetUserCreditBalance(id)
 	require.NoError(t, err)
-	require.Equal(t, 1000, balance.Quota)
-	require.Equal(t, 3000, balance.CreditUsed)
+	require.Zero(t, balance.Quota)
+	require.Equal(t, 2000, balance.CreditUsed)
 	require.Equal(t, 3000, balance.AvailableWalletQuota())
+}
+
+func TestCreditWalletSettlementUsesCommittedCashWithOverlappingReservations(t *testing.T) {
+	testCustomerBillCurrency(t, 9, 500_000)
+	issueAt := CustomerBillMonthStart(time.Now())
+	occurredAt := issueAt.AddDate(0, -1, 0).Unix()
+	const reservation = 102_240
+
+	for _, tc := range []struct {
+		name       string
+		actual     [2]int
+		credit     [2]int
+		wallet     int
+		walletDebt int64
+		due        string
+	}{
+		{name: "success before refund", actual: [2]int{88_000, 0}, wallet: 12_000, due: "0.00"},
+		{name: "refund before success", actual: [2]int{0, 88_000}, wallet: 12_000, due: "0.00"},
+		{name: "both succeed", actual: [2]int{88_000, 88_000}, credit: [2]int{0, 76_000}, due: "1.37"},
+		{name: "delivered charge exceeds available funds", actual: [2]int{280_000, 0}, credit: [2]int{150_000, 0}, wallet: -30_000, walletDebt: 30_000, due: "3.24"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			truncateTables(t)
+			const id = 632
+			seedCreditUser(t, id, 150_000, 0, 0)
+			require.NoError(t, IncreaseUserQuota(id, 100_000, true))
+			startCustomerBillingForTest(t, id, occurredAt)
+			for range 2 {
+				ok, err := TryReserveUserQuota(id, reservation)
+				require.NoError(t, err)
+				require.True(t, ok)
+			}
+			for i, actual := range tc.actual {
+				var usage []CustomerBillUsage
+				if actual > 0 {
+					usage = []CustomerBillUsage{{Reference: fmt.Sprintf("overlap-%d", i), OccurredAt: occurredAt}}
+				}
+				credit, err := SettleWalletQuota(id, reservation, actual, usage...)
+				require.NoError(t, err)
+				require.Equal(t, tc.credit[i], credit)
+			}
+			var user User
+			require.NoError(t, DB.First(&user, id).Error)
+			require.Equal(t, tc.wallet, user.Quota)
+			require.Equal(t, tc.credit[0]+tc.credit[1], user.CreditUsed)
+			require.Zero(t, user.WalletReservedQuota)
+
+			issued, err := issueNextMonthlyCustomerBill(t.Context(), id, issueAt)
+			require.NoError(t, err)
+			require.True(t, issued)
+			page, err := ListCustomerBills(id, 10, 0)
+			require.NoError(t, err)
+			require.Len(t, page.Items, 1)
+			bill := page.Items[0]
+			require.EqualValues(t, tc.actual[0]+tc.actual[1], bill.Totals.Quota)
+			require.EqualValues(t, user.CreditUsed, bill.Totals.CreditQuota)
+			require.Equal(t, tc.walletDebt, bill.Totals.WalletDebtQuota)
+			require.Equal(t, tc.due, bill.OutstandingCNY)
+		})
+	}
 }
 
 // A refund cancels the account's current debt, up to the original credit share.

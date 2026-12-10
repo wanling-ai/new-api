@@ -24,6 +24,7 @@ ADD go.mod go.sum ./
 ADD relaykit/go.mod ./relaykit/go.mod
 ADD tokenkit/go.mod ./tokenkit/go.mod
 ADD pluginkit/go.mod ./pluginkit/go.mod
+ARG GOPROXY="https://goproxy.cn|https://mirrors.aliyun.com/goproxy/|https://proxy.golang.org,direct"
 RUN go mod download
 
 COPY . .

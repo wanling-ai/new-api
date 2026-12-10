@@ -93,7 +93,7 @@ func TestCustomerBillRecordsCompletedWalletSettlementOnceWhenEstimateMatches(t *
 	require.EqualValues(t, 40, events[0].CreditQuota)
 }
 
-func TestCreditSettlementFollowsForkWithPendingRequests(t *testing.T) {
+func TestCreditSettlementUsesCashWhileAnotherRequestIsPending(t *testing.T) {
 	truncate(t)
 	const userID = 9541
 	seedUser(t, userID, 50)
@@ -106,9 +106,9 @@ func TestCreditSettlementFollowsForkWithPendingRequests(t *testing.T) {
 
 	balance, err := model.GetUserCreditBalance(userID)
 	require.NoError(t, err)
-	require.Equal(t, 30, balance.Quota)
-	require.Equal(t, 20, balance.CreditUsed)
-	require.Equal(t, 20, completed.relayInfo.CreditConsumed)
+	require.Equal(t, 10, balance.Quota)
+	require.Zero(t, balance.CreditUsed)
+	require.Zero(t, completed.relayInfo.CreditConsumed)
 }
 
 func TestCreditSettlementCanRetryAfterPostingFailure(t *testing.T) {

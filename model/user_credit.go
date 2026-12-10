@@ -126,12 +126,13 @@ func settleWalletQuotaTx(tx *gorm.DB, id, prepaid, actual int, requireAvailable 
 	}
 
 	quota := row.Quota - delta
-	// A direct charge may only allocate the overdraft it creates.
-	pending := 0
-	if prepaid == 0 {
-		pending = max(0, -row.Quota)
-	}
-	credit := min(actual, max(0, -quota-pending), max(0, row.CreditLimit-row.CreditUsed-pending))
+	// Reservations affect admission. Assign the settled charge using the cash
+	// balance before those holds, including precharges made before the counter existed.
+	committedWallet := int64(row.Quota) + max(row.WalletReservedQuota, int64(prepaid))
+	unfunded := max(0, int64(actual)-max(0, committedWallet))
+	existingWalletDebt := max(0, -committedWallet)
+	remainingCredit := max(0, int64(row.CreditLimit)-int64(row.CreditUsed)-existingWalletDebt)
+	credit := int(min(unfunded, remainingCredit))
 	if quota+credit > common.MaxWalletQuota || quota+credit < -common.MaxWalletQuota {
 		return 0, ErrWalletQuotaLimitExceeded
 	}
@@ -143,10 +144,7 @@ func settleWalletQuotaTx(tx *gorm.DB, id, prepaid, actual int, requireAvailable 
 		if len(usage) > 0 {
 			fact = usage[0]
 		}
-		// Other in-flight reservations reduced quota but have not spent the
-		// wallet. The request's own precharge can predate the reservation counter.
-		settledWallet := int64(row.Quota) + max(row.WalletReservedQuota, int64(prepaid))
-		walletDebt := max(0, int64(actual-credit)-max(0, settledWallet))
+		walletDebt := unfunded - int64(credit)
 		if err := recordCustomerBillCharge(tx, id, actual, credit, walletDebt, fact); err != nil {
 			return 0, err
 		}

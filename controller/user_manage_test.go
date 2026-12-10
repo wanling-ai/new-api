@@ -873,13 +873,14 @@ func TestEnterpriseCreditReservationsAcrossConnections(t *testing.T) {
 	require.Equal(t, -60, balance.Quota)
 	require.Zero(t, balance.AvailableWalletQuota())
 
-	for _, actual := range []int{25, 0, 25, 0} {
-		_, err := model.SettleWalletQuota(customer.Id, 25, actual)
+	for _, settlement := range []struct{ actual, credit int }{{25, 0}, {0, 0}, {25, 10}, {0, 0}} {
+		credit, err := model.SettleWalletQuota(customer.Id, 25, settlement.actual)
 		require.NoError(t, err)
+		require.Equal(t, settlement.credit, credit)
 	}
 	balance, err = model.GetUserCreditBalance(customer.Id)
 	require.NoError(t, err)
-	require.Equal(t, 25, balance.Quota)
-	require.Equal(t, 35, balance.CreditUsed)
+	require.Zero(t, balance.Quota)
+	require.Equal(t, 10, balance.CreditUsed)
 	require.Equal(t, 50, balance.AvailableWalletQuota())
 }

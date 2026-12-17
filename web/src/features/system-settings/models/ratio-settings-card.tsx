@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
-import { useMutation } from '@tanstack/react-query'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
@@ -137,6 +137,7 @@ const createGroupSchema = (t: Translate) =>
     TopupGroupRatio: createJsonStringField(t),
     UserUsableGroups: createJsonStringField(t),
     GroupGroupRatio: createJsonStringField(t),
+    GroupModelRatios: createJsonStringField(t),
     AutoGroups: createJsonStringField(t, {
       predicate: (parsed) =>
         Array.isArray(parsed) &&
@@ -150,6 +151,23 @@ const createGroupSchema = (t: Translate) =>
 
 type ModelFormValues = z.infer<ReturnType<typeof createModelSchema>>
 type GroupFormValues = z.infer<ReturnType<typeof createGroupSchema>>
+
+function formatGroupValues(
+  values: GroupFormValues,
+  format = normalizeJsonString
+) {
+  return {
+    ...values,
+    GroupRatio: format(values.GroupRatio),
+    TopupGroupRatio: format(values.TopupGroupRatio),
+    UserUsableGroups: format(values.UserUsableGroups),
+    GroupGroupRatio: format(values.GroupGroupRatio),
+    GroupModelRatios: format(values.GroupModelRatios),
+    AutoGroups: format(values.AutoGroups),
+    GroupSpecialUsableGroup: format(values.GroupSpecialUsableGroup),
+  }
+}
+
 type RatioTabId =
   | 'models'
   | 'unset-models'
@@ -175,9 +193,13 @@ export function RatioSettingsCard({
   const { t } = useTranslation()
   const isMobile = useMediaQuery('(max-width: 639px)')
   const updateOption = useUpdateOption()
+  const queryClient = useQueryClient()
   const [confirmOpen, setConfirmOpen] = useState(false)
 
-  const pricingQuery = useModelPricing()
+  const pricingQuery = useModelPricing(
+    [],
+    visibleTabs.includes('models') || visibleTabs.includes('unset-models')
+  )
   const savePricing = useSaveModelPricing()
   const [pricingBaseline, setPricingBaseline] =
     useState<ModelPricingConfig | null>(null)
@@ -243,18 +265,7 @@ export function RatioSettingsCard({
     modelNormalizedDefaults.current
   )
 
-  const groupNormalizedDefaults = useRef({
-    GroupRatio: normalizeJsonString(groupDefaults.GroupRatio),
-    TopupGroupRatio: normalizeJsonString(groupDefaults.TopupGroupRatio),
-    UserUsableGroups: normalizeJsonString(groupDefaults.UserUsableGroups),
-    GroupGroupRatio: normalizeJsonString(groupDefaults.GroupGroupRatio),
-    AutoGroups: normalizeJsonString(groupDefaults.AutoGroups),
-    MaxTokenAutoGroups: groupDefaults.MaxTokenAutoGroups,
-    DefaultUseAutoGroup: groupDefaults.DefaultUseAutoGroup,
-    GroupSpecialUsableGroup: normalizeJsonString(
-      groupDefaults.GroupSpecialUsableGroup
-    ),
-  })
+  const groupNormalizedDefaults = useRef(formatGroupValues(groupDefaults))
   const modelSchema = useMemo(() => createModelSchema(t), [t])
   const groupSchema = useMemo(() => createGroupSchema(t), [t])
 
@@ -282,17 +293,7 @@ export function RatioSettingsCard({
   const groupForm = useForm<GroupFormValues>({
     resolver: zodResolver(groupSchema),
     mode: 'onChange',
-    defaultValues: {
-      ...groupDefaults,
-      GroupRatio: formatJsonForTextarea(groupDefaults.GroupRatio),
-      TopupGroupRatio: formatJsonForTextarea(groupDefaults.TopupGroupRatio),
-      UserUsableGroups: formatJsonForTextarea(groupDefaults.UserUsableGroups),
-      GroupGroupRatio: formatJsonForTextarea(groupDefaults.GroupGroupRatio),
-      AutoGroups: formatJsonForTextarea(groupDefaults.AutoGroups),
-      GroupSpecialUsableGroup: formatJsonForTextarea(
-        groupDefaults.GroupSpecialUsableGroup
-      ),
-    },
+    defaultValues: formatGroupValues(groupDefaults, formatJsonForTextarea),
   })
 
   useEffect(() => {
@@ -333,30 +334,8 @@ export function RatioSettingsCard({
   }, [modelDefaults, modelForm])
 
   useEffect(() => {
-    groupNormalizedDefaults.current = {
-      GroupRatio: normalizeJsonString(groupDefaults.GroupRatio),
-      TopupGroupRatio: normalizeJsonString(groupDefaults.TopupGroupRatio),
-      UserUsableGroups: normalizeJsonString(groupDefaults.UserUsableGroups),
-      GroupGroupRatio: normalizeJsonString(groupDefaults.GroupGroupRatio),
-      AutoGroups: normalizeJsonString(groupDefaults.AutoGroups),
-      MaxTokenAutoGroups: groupDefaults.MaxTokenAutoGroups,
-      DefaultUseAutoGroup: groupDefaults.DefaultUseAutoGroup,
-      GroupSpecialUsableGroup: normalizeJsonString(
-        groupDefaults.GroupSpecialUsableGroup
-      ),
-    }
-
-    groupForm.reset({
-      ...groupDefaults,
-      GroupRatio: formatJsonForTextarea(groupDefaults.GroupRatio),
-      TopupGroupRatio: formatJsonForTextarea(groupDefaults.TopupGroupRatio),
-      UserUsableGroups: formatJsonForTextarea(groupDefaults.UserUsableGroups),
-      GroupGroupRatio: formatJsonForTextarea(groupDefaults.GroupGroupRatio),
-      AutoGroups: formatJsonForTextarea(groupDefaults.AutoGroups),
-      GroupSpecialUsableGroup: formatJsonForTextarea(
-        groupDefaults.GroupSpecialUsableGroup
-      ),
-    })
+    groupNormalizedDefaults.current = formatGroupValues(groupDefaults)
+    groupForm.reset(formatGroupValues(groupDefaults, formatJsonForTextarea))
   }, [groupDefaults, groupForm])
 
   const saveModelRatios = useCallback(
@@ -411,18 +390,7 @@ export function RatioSettingsCard({
 
   const saveGroupRatios = useCallback(
     async (values: GroupFormValues) => {
-      const normalized = {
-        GroupRatio: normalizeJsonString(values.GroupRatio),
-        TopupGroupRatio: normalizeJsonString(values.TopupGroupRatio),
-        UserUsableGroups: normalizeJsonString(values.UserUsableGroups),
-        GroupGroupRatio: normalizeJsonString(values.GroupGroupRatio),
-        AutoGroups: normalizeJsonString(values.AutoGroups),
-        MaxTokenAutoGroups: values.MaxTokenAutoGroups,
-        DefaultUseAutoGroup: values.DefaultUseAutoGroup,
-        GroupSpecialUsableGroup: normalizeJsonString(
-          values.GroupSpecialUsableGroup
-        ),
-      }
+      const normalized = formatGroupValues(values)
 
       // Map form field names to API keys (most are 1:1, except GroupSpecialUsableGroup)
       const apiKeyMap: Record<string, string> = {
@@ -436,14 +404,25 @@ export function RatioSettingsCard({
         (key) => normalized[key] !== groupNormalizedDefaults.current[key]
       )
 
+      const groupChanged = updates.includes('GroupGroupRatio')
+      const modelsChanged = updates.includes('GroupModelRatios')
       for (const key of updates) {
-        const apiKey = apiKeyMap[key] || key
-        await updateOption.mutateAsync({ key: apiKey, value: normalized[key] })
+        if (groupChanged && key === 'GroupModelRatios') continue
+        await updateOption.mutateAsync({
+          key: apiKeyMap[key] || key,
+          value: normalized[key],
+          ...(modelsChanged && key === 'GroupGroupRatio'
+            ? { group_model_ratios: normalized.GroupModelRatios }
+            : {}),
+        })
       }
 
       groupNormalizedDefaults.current = normalized
+      if (groupChanged || modelsChanged) {
+        void queryClient.invalidateQueries({ queryKey: ['pricing'] })
+      }
     },
-    [updateOption]
+    [updateOption, queryClient]
   )
 
   const handleResetRatios = useCallback(() => {

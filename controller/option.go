@@ -136,8 +136,9 @@ func GetOptions(c *gin.Context) {
 }
 
 type OptionUpdateRequest struct {
-	Key   string `json:"key"`
-	Value any    `json:"value"`
+	GroupModelRatios *string `json:"group_model_ratios,omitempty"`
+	Key              string  `json:"key"`
+	Value            any     `json:"value"`
 }
 
 func UpdatePasskeyDomains(c *gin.Context) {
@@ -423,7 +424,14 @@ func UpdateOption(c *gin.Context) {
 		common.ApiSuccess(c, change)
 		return
 	}
-	err = model.UpdateOption(option.Key, option.Value.(string))
+	if option.Key == "GroupGroupRatio" && option.GroupModelRatios != nil {
+		err = model.UpdateOptionsBulk(map[string]string{
+			"GroupGroupRatio":  option.Value.(string),
+			"GroupModelRatios": *option.GroupModelRatios,
+		})
+	} else {
+		err = model.UpdateOption(option.Key, option.Value.(string))
+	}
 	if err != nil {
 		if errors.Is(err, system_setting.ErrPasskeyRPIDInvalid) {
 			writeSecurityOperationError(c, err)

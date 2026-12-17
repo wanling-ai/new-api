@@ -289,17 +289,34 @@ export function evaluateTaskVisualConfig(
 export function evaluateTaskUsageExamples(
   expression: string | null | undefined,
   schema: BillingUsageSchema | null | undefined,
-  examples: BillingUsageExample[] | null | undefined
+  examples: BillingUsageExample[] | null | undefined,
+  ratioForExample?: (
+    tier: Pick<TaskVisualTier, 'label' | 'conditions'>
+  ) => number
 ): { label: string; total: number }[] {
   if (!expression || !schema || !examples?.length) return []
   const { billingExpr } = splitBillingExprAndRequestRules(expression)
   const config = tryParseTaskVisualConfig(billingExpr, schema)
   if (!config) return []
   const rows: { label: string; total: number }[] = []
+  const fields = new Set(
+    config.tiers.flatMap((tier) => tier.conditions.map((c) => c.field))
+  )
   for (const example of examples) {
     const result = evaluateTaskVisualConfig(config, example.facts, schema)
     if (!result) continue
-    rows.push({ label: example.label, total: result.total })
+    rows.push({
+      label: example.label,
+      total:
+        result.total *
+        (ratioForExample?.({
+          label: result.tier.label,
+          conditions: [...fields].map((field) => ({
+            field,
+            value: String(example.facts[field]),
+          })),
+        }) ?? 1),
+    })
   }
   return rows
 }

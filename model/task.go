@@ -192,6 +192,8 @@ type TaskPluginAuthorSnapshot struct {
 
 // TaskBillingContext 记录任务提交时的计费参数，以便轮询阶段可以重新计算额度。
 type TaskBillingContext struct {
+	CostSnapshot    *TaskCostSnapshot            `json:"cost_snapshot,omitempty"`
+	UserGroup       string                       `json:"user_group,omitempty"`        // 客户分组，Task.Group 仍为实际路由分组
 	ModelPrice      float64                      `json:"model_price,omitempty"`       // 模型单价
 	GroupRatio      float64                      `json:"group_ratio,omitempty"`       // 分组倍率
 	ModelRatio      float64                      `json:"model_ratio,omitempty"`       // 模型倍率
@@ -594,6 +596,10 @@ func (t *Task) InsertWithWalletSettlement(ctx context.Context, prepaid, tokenRes
 			return err
 		}
 		t.PrivateData.CreditConsumed = credit
+		// Credit charges always produce a consume log, even if repaid before a refund.
+		if bc := t.PrivateData.BillingContext; credit != 0 && bc != nil && bc.CostSnapshot != nil {
+			bc.CostSnapshot.LogDisabled = false
+		}
 		if tokenID > 0 && tokenDelta != 0 {
 			if err := decreaseTokenQuota(tx, tokenID, tokenDelta); err != nil {
 				return err

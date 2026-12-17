@@ -807,6 +807,10 @@ func executeTaskSubmissionWith(
 	task.PrivateData.TokenId = relayInfo.TokenId
 	task.PrivateData.NodeName = common.NodeName
 	task.PrivateData.BillingContext = &model.TaskBillingContext{
+		CostSnapshot: model.NewTaskCostSnapshot(
+			relayInfo.ChannelId, relayInfo.ChannelOtherSettings, relayInfo.OriginModelName,
+			relayInfo.PriceData.StandardQuota, relayInfo.TieredBillingSnapshot,
+		),
 		ModelPrice:      relayInfo.PriceData.ModelPrice,
 		GroupRatio:      relayInfo.PriceData.GroupRatioInfo.GroupRatio,
 		ModelRatio:      relayInfo.PriceData.ModelRatio,
@@ -814,6 +818,10 @@ func executeTaskSubmissionWith(
 		OriginModelName: relayInfo.OriginModelName,
 		PerCallBilling:  common.StringsContains(constant.TaskPricePatches, relayInfo.OriginModelName) || relayInfo.PriceData.UsePrice,
 		TieredSnapshot:  relayInfo.TieredBillingSnapshot,
+	}
+	// Token adjustments read live prices for the groups that submitted the task.
+	if bc := task.PrivateData.BillingContext; bc.TieredSnapshot == nil && !bc.PerCallBilling {
+		bc.UserGroup = relayInfo.UserGroup
 	}
 	task.Quota = result.Quota
 	task.Data = result.TaskData

@@ -27,6 +27,8 @@ type PricingPluginVariant struct {
 }
 
 type Pricing struct {
+	// Populated only on the per-viewer copy returned by GetPricing.
+	ModelDiscounts         map[string]dto.ModelDiscount         `json:"model_discounts,omitempty"`
 	BillingPluginVariants  []PricingPluginVariant               `json:"billing_plugin_variants,omitempty"`
 	ModelName              string                               `json:"model_name"`
 	Description            string                               `json:"description,omitempty"`

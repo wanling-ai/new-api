@@ -428,6 +428,44 @@ const videoSchema: BillingUsageSchema = {
 const videoExpression =
   'u("video_input") == "none" ? tier("none", u("tokens") * 10 / 1000000) : tier("video", u("tokens") * 6 / 1000000)'
 
+it('quotes every resolution covered by the fallback in the customer group table', () => {
+  vi.spyOn(api, 'get').mockResolvedValue({ data: { data: { groups: [] } } })
+  const client = new QueryClient()
+  clients.push(client)
+  const video: PricingModel = {
+    ...model,
+    billing_usage_schema: {
+      ...videoSchema,
+      resolution: { enum: ['720p', '1080p'] },
+    },
+    billing_expr:
+      'u("resolution") == "720p" && u("video_input") == "none" ? tier("a", u("tokens") * 46 / 1000000) : tier("b", u("tokens") * 51 / 1000000)',
+    model_discounts: {
+      default: {
+        dimension: 'resolution',
+        values: { '720p': 0.6, '1080p': 0.5 },
+      },
+    },
+  }
+  render(
+    <QueryClientProvider client={client}>
+      <ModelDetailsContent
+        model={video}
+        groupRatio={{ default: 1 }}
+        usableGroup={{ default: { desc: '', ratio: 1 } }}
+        endpointMap={{}}
+        autoGroups={[]}
+        priceRate={1}
+        usdExchangeRate={1}
+        tokenUnit='M'
+      />
+    </QueryClientProvider>
+  )
+  expect(screen.getByText('$27.6')).toBeVisible()
+  expect(screen.getByText('$30.6')).toBeVisible()
+  expect(screen.getAllByText('$25.5')).toHaveLength(2)
+})
+
 it('uses plugin option labels and infers a unique fallback without expanding unrelated fields', async () => {
   render(
     <DynamicPricingBreakdown

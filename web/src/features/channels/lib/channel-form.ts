@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { z } from 'zod'
 
+import type { ModelDiscounts } from '@/features/model-pricing/model-discounts'
 import {
   type ServerTimeZone,
   zonedDateString,
@@ -229,6 +230,7 @@ export const channelFormSchema = z
       ),
     priority: z.number().optional(),
     weight: z.number().optional(),
+    model_cost_ratios: z.custom<ModelDiscounts>().optional(),
     cost_ratio: z
       .number()
       .gt(0, 'Channel cost ratio must be greater than 0 and at most 10')
@@ -963,6 +965,13 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
     delete settingsObj.plugin_routes
   }
 
+  if (formData.model_cost_ratios) {
+    if (Object.keys(formData.model_cost_ratios).length) {
+      settingsObj.model_cost_ratios = formData.model_cost_ratios
+    } else {
+      delete settingsObj.model_cost_ratios
+    }
+  }
   return JSON.stringify(settingsObj)
 }
 

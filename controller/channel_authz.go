@@ -143,6 +143,7 @@ var channelNonSensitiveFields = map[string]struct{}{
 	// cost_ratio only feeds admin cost accounting; it never changes routing,
 	// credentials or what users are charged.
 	"cost_ratio":          {},
+	"model_cost_ratios":   {},
 	"cost_mode":           {},
 	"monthly_cost_usd":    {},
 	"cost_effective_from": {},

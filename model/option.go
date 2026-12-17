@@ -158,6 +158,7 @@ func InitOptionMap() {
 	common.OptionMap["CacheRatio"] = ratio_setting.CacheRatio2JSONString()
 	common.OptionMap["CreateCacheRatio"] = ratio_setting.CreateCacheRatio2JSONString()
 	common.OptionMap["GroupRatio"] = ratio_setting.GroupRatio2JSONString()
+	common.OptionMap["GroupModelRatios"] = ratio_setting.GroupModelRatiosJSON()
 	common.OptionMap["GroupGroupRatio"] = ratio_setting.GroupGroupRatio2JSONString()
 	common.OptionMap["UserUsableGroups"] = setting.UserUsableGroups2JSONString()
 	common.OptionMap["CompletionRatio"] = ratio_setting.CompletionRatio2JSONString()
@@ -212,18 +213,25 @@ func LoadOptionsFromDatabase() error {
 		}
 	}()
 	passkeyOptions := make(map[string]string)
+	groupPricing := make(map[string]string)
 	for _, option := range options {
-		if IsPasskeyDomainOption(option.Key) {
+		switch {
+		case isGroupPricingOption(option.Key):
+			groupPricing[option.Key] = option.Value
+		case IsPasskeyDomainOption(option.Key):
 			passkeyOptions[option.Key] = option.Value
-			continue
-		}
-		err := updateOptionMap(option.Key, option.Value)
-		if err != nil {
-			common.SysLog(common.LogText("failed to update option map: %s", err.Error()))
+		default:
+			if err := updateOptionMap(option.Key, option.Value); err != nil {
+				common.SysLog(common.LogText("failed to update option map: %s", err.Error()))
+			}
 		}
 	}
 	applyPasskeyDomainOptions(passkeyOptions)
-	return nil
+	applyPricing, err := ratio_setting.PrepareGroupPricing(groupPricing)
+	if err == nil && applyPricing != nil {
+		applyPricing()
+	}
+	return err
 }
 
 func SyncOptions(frequency int) {
@@ -236,7 +244,15 @@ func SyncOptions(frequency int) {
 	}
 }
 
+func isGroupPricingOption(key string) bool {
+	return key == "GroupGroupRatio" || key == "GroupModelRatios"
+}
+
 func validateOptionValue(key string, value string) error {
+	if isGroupPricingOption(key) {
+		_, err := ratio_setting.PrepareGroupPricing(map[string]string{key: value})
+		return err
+	}
 	if key == legacyAccessTokenRetireAtKey {
 		return errLegacyRetireAtReadOnly
 	}
@@ -289,6 +305,9 @@ func validateOptionValue(key string, value string) error {
 }
 
 func UpdateOption(key string, value string) error {
+	if key == "group_ratio_setting.group_group_ratio" {
+		key = "GroupGroupRatio"
+	}
 	if IsRequestPolicyOption(key) {
 		return UpdateRequestPolicyOptions(map[string]string{key: value})
 	}
@@ -298,6 +317,9 @@ func UpdateOption(key string, value string) error {
 	}
 	if IsModelPricingOption(key) {
 		return UpdateModelPricingOptions(map[string]string{key: value})
+	}
+	if isGroupPricingOption(key) {
+		return UpdateOptionsBulk(map[string]string{key: value})
 	}
 	if err := validateOptionValue(key, value); err != nil {
 		return err
@@ -333,7 +355,15 @@ func UpdateOptionsBulk(values map[string]string) error {
 			return err
 		}
 	}
+	var pricing map[string]string
 	for key, value := range values {
+		if isGroupPricingOption(key) {
+			if pricing == nil {
+				pricing = make(map[string]string, 2)
+			}
+			pricing[key] = value
+			continue
+		}
 		if err := validateOptionValue(key, value); err != nil {
 			return err
 		}
@@ -358,7 +388,25 @@ func UpdateOptionsBulk(values map[string]string) error {
 		}
 	}
 
+	var applyPricing func()
 	err := DB.Transaction(func(tx *gorm.DB) error {
+		if len(pricing) == 1 {
+			// Check single-key updates against the other saved option, not a stale node cache.
+			var rows []Option
+			if err := lockForUpdate(tx).Find(&rows, []string{"GroupGroupRatio", "GroupModelRatios"}).Error; err != nil {
+				return err
+			}
+			for _, row := range rows {
+				if _, supplied := pricing[row.Key]; !supplied {
+					pricing[row.Key] = row.Value
+				}
+			}
+		}
+		var err error
+		applyPricing, err = ratio_setting.PrepareGroupPricing(pricing)
+		if err != nil {
+			return err
+		}
 		for k, v := range values {
 			option := Option{Key: k}
 			if err := tx.FirstOrCreate(&option, Option{Key: k}).Error; err != nil {
@@ -375,7 +423,13 @@ func UpdateOptionsBulk(values map[string]string) error {
 		return err
 	}
 	BumpSyncTopic(SyncTopicOptions)
+	if applyPricing != nil {
+		applyPricing()
+	}
 	for k, v := range values {
+		if isGroupPricingOption(k) {
+			continue
+		}
 		if err := updateOptionMap(k, v); err != nil {
 			return err
 		}
@@ -673,6 +727,8 @@ func updateOptionMap(key string, value string) (err error) {
 		err = ratio_setting.UpdateModelRatioByJSONString(value)
 	case "GroupRatio":
 		err = ratio_setting.UpdateGroupRatioByJSONString(value)
+	case "GroupModelRatios":
+		err = ratio_setting.UpdateGroupModelRatios(value)
 	case "GroupGroupRatio":
 		err = ratio_setting.UpdateGroupGroupRatioByJSONString(value)
 	case "UserUsableGroups":

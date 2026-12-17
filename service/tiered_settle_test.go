@@ -62,6 +62,28 @@ func makeRelayInfo(expr string, groupRatio float64, estPrompt, estCompletion int
 // Existing tests (preserved)
 // ---------------------------------------------------------------------------
 
+func TestRetryRebindsDiscountEvenWhenEstimatedRateMatches(t *testing.T) {
+	info := makeRelayInfo(sonnetTieredExpr, .8, 1000, 0)
+	info.TieredBillingSnapshot.ModelDiscount = &dto.ModelDiscount{Ratio: .8, Values: map[string]float64{"long_context": .5}}
+	// The new group quotes the same short tier but a different long tier.
+	info.PriceData.GroupRatioInfo = types.GroupRatioInfo{GroupRatio: .8, ModelDiscount: &dto.ModelDiscount{
+		Ratio: .8, Values: map[string]float64{"long_context": .7},
+	}}
+	_, err := refreshTieredBillingGroup(info)
+	require.NoError(t, err)
+	params := billingexpr.TokenParams{P: 300000, Len: 300000}
+	_, quota, result := TryTieredSettle(info, params)
+	require.NotNil(t, result)
+	assert.Equal(t, 315000, quota)
+
+	// An ordinary group with the same estimate must clear the prior override.
+	info.PriceData.GroupRatioInfo = types.GroupRatioInfo{GroupRatio: .8}
+	_, err = refreshTieredBillingGroup(info)
+	require.NoError(t, err)
+	_, quota, _ = TryTieredSettle(info, params)
+	assert.Equal(t, 360000, quota)
+}
+
 func TestTryTieredSettleUsesFrozenRequestInput(t *testing.T) {
 	exprStr := `param("service_tier") == "fast" ? tier("fast", p * 2) : tier("normal", p)`
 	relayInfo := &relaycommon.RelayInfo{

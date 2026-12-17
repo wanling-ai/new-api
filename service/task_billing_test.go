@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,7 @@ import (
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
@@ -871,6 +873,7 @@ func TestRefundTaskQuota_Wallet(t *testing.T) {
 	assert.Equal(t, model.LogTypeRefund, log.Type)
 	assert.Equal(t, preConsumed, log.Quota)
 	assert.Equal(t, "test-model", log.ModelName)
+	assert.Nil(t, log.CostQuota, "do not estimate a reversal without a booked cost")
 	assert.Zero(t, task.Quota)
 	assert.Zero(t, getTaskQuota(t, task.ID))
 }
@@ -1851,4 +1854,354 @@ func TestRecalculateTopUpChargeSettlesOverdraft(t *testing.T) {
 	log := getLastLog(t)
 	require.Equal(t, 500, log.Quota)
 	require.Equal(t, 300, log.CreditConsumed)
+}
+
+func TestDiscountInheritsWhenExpressionNoLongerUsesDimension(t *testing.T) {
+	const expr = `tier("flat",u("tokens") * 51 / 1000000)`
+	snap := &billingexpr.BillingSnapshot{ExprString: expr, ExprHash: billingexpr.ExprHashString(expr),
+		TaskUsageBilling: true, QuotaPerUnit: 100, GroupRatio: .7, UsageFacts: map[string]any{"resolution": "1080p"},
+		ModelDiscount: &dto.ModelDiscount{Ratio: .7, Dimension: "resolution", Values: map[string]float64{"1080p": .5}}}
+	result, _, err := EvaluateTaskCompletionUsage(snap, map[string]any{"tokens": 1_000_000.0})
+	require.NoError(t, err)
+	assert.Equal(t, 3570, result.ActualQuotaAfterGroup)
+}
+
+func TestTaskSettlementAccounting(t *testing.T) {
+	const expr = `u("resolution") == "720p" ? tier("low", u("tokens") * 46 / 1000000) : tier("high", u("tokens") * 51 / 1000000)`
+	const name = "test-model"
+	original := common.DataExportEnabled
+	common.DataExportEnabled = true
+	t.Cleanup(func() { common.DataExportEnabled = original })
+	require.NoError(t, model.DB.AutoMigrate(&model.QuotaData{}))
+	regular := types.GroupRatioInfo{GroupRatio: .8}
+	free := types.GroupRatioInfo{}
+	flat := types.GroupRatioInfo{GroupRatio: 1, ModelDiscount: &dto.ModelDiscount{Ratio: .8}}
+	tier := types.GroupRatioInfo{GroupRatio: 1, ModelDiscount: &dto.ModelDiscount{Ratio: .7, Dimension: "resolution", Values: map[string]float64{"720p": .6, "1080p": .5}}}
+	same := types.GroupRatioInfo{GroupRatio: 1, ModelDiscount: &dto.ModelDiscount{Ratio: .7, Dimension: "resolution", Values: map[string]float64{"720p": .8}}}
+	for _, tc := range []struct {
+		name                   string
+		sale                   types.GroupRatioInfo
+		purchase               bool
+		res                    string
+		tokens, channelRate    float64
+		charge, standard, cost int
+	}{
+		{"group", regular, false, "720p", 500_000, .1, 1840, 2300, 1196},
+		{"model", flat, false, "720p", 500_000, .1, 1840, 2300, 1196},
+		{"tier", same, false, "720p", 500_000, .1, 1840, 2300, 1196},
+		{"cost only", regular, true, "720p", 500_000, .1, 1840, 2300, 1196},
+		{"partial refund", tier, true, "720p", 500_000, .1, 1380, 2300, 1196},
+		{"free group", free, false, "720p", 2_000_000, .52, 0, 4600, 2392},
+		{"free group with tier purchase", free, true, "720p", 2_000_000, .52, 0, 4600, 2392},
+		{"group top-up changed", regular, false, "720p", 2_000_000, .1, 7360, 9200, 2852},
+		{"group top-up unchanged", regular, false, "720p", 2_000_000, .52, 7360, 9200, 4784},
+		{"model top-up changed", flat, false, "720p", 2_000_000, .1, 7360, 9200, 2852},
+		{"model top-up unchanged", flat, false, "720p", 2_000_000, .52, 7360, 9200, 4784},
+		{"resolution top-up changed", same, false, "720p", 2_000_000, .1, 7360, 9200, 2852},
+		{"resolution top-up unchanged", same, false, "720p", 2_000_000, .52, 7360, 9200, 4784},
+		{"ordinary top-up rounding", regular, false, "720p", 1_000_400, .1, 3681, 4601, 2392},
+		// An adjustment uses the frozen 0.6 sale ratio, even if the final tier charges 0.5.
+		{"customer refund with extra usage", tier, false, "1080p", 1_000_000, .1, 2550, 4250, 2210},
+		{"failure", regular, false, "", 0, .1, 0, 0, 0},
+		{"free task failure", free, true, "", 0, .1, 0, 0, 0},
+		{"refund after tier change", tier, true, "1080p", 1_000_000, .1, 2550, 4250, 2210},
+		{"extra charge", tier, true, "1080p", 2_000_000, .1, 5100, 8500, 4030},
+		{"unchanged charge", tier, true, "1080p", 1_082_353, .1, 2760, 4600, 2392},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			truncate(t)
+			model.SaveQuotaDataCache()
+			require.NoError(t, model.DB.Exec("DELETE FROM quota_data").Error)
+			seedUser(t, 36, 100_000)
+			seedChannel(t, 42)
+			seedToken(t, 1, 36, "task-settle", 100_000)
+			require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", 36).Update("customer_billing_started_at", 1).Error)
+			require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", 42).Update("cost_ratio", .52).Error)
+			settings := dto.ChannelOtherSettings{}
+			if tc.purchase {
+				settings.ModelCostRatios = dto.ModelDiscounts{name: {Dimension: "resolution", Values: map[string]float64{"720p": .52, "1080p": .42}}}
+				raw, err := common.Marshal(settings)
+				require.NoError(t, err)
+				require.NoError(t, model.DB.Model(&model.Channel{Id: 42}).Update("settings", string(raw)).Error)
+			}
+			facts := map[string]any{"resolution": "720p", "tokens": float64(1_000_000)}
+			group := tc.sale
+			group.ApplyModelDiscount("low", facts)
+			pre := common.QuotaRound(4600 * group.GroupRatio)
+			task := makeTask(36, 42, pre, 1, BillingSourceWallet, 0)
+			bc := task.PrivateData.BillingContext
+			bc.GroupRatio = group.GroupRatio
+			bc.TieredSnapshot = &billingexpr.BillingSnapshot{
+				ExprString: expr, ExprHash: billingexpr.ExprHashString(expr), TaskUsageBilling: true,
+				GroupRatio: group.GroupRatio, QuotaPerUnit: 100, EstimatedTier: "low",
+				UsageFacts: facts, ModelDiscount: group.ModelDiscount,
+			}
+			bc.CostSnapshot = model.NewTaskCostSnapshot(42, settings, name, 4600, bc.TieredSnapshot)
+			require.NoError(t, task.InsertWithWalletSettlement(t.Context(), 0, 0, "task-settle"))
+			callLogTaskConsumption(t, &relaycommon.RelayInfo{
+				UserId: 36, TokenId: 1, OriginModelName: name, UsingGroup: task.Group,
+				ChannelMeta: &relaycommon.ChannelMeta{ChannelId: 42}, TaskRelayInfo: &relaycommon.TaskRelayInfo{},
+				TieredBillingSnapshot: bc.TieredSnapshot,
+				PriceData:             types.PriceData{Quota: pre, StandardQuota: 4600, GroupRatioInfo: group},
+			}, task)
+			model.SaveQuotaDataCache()
+			require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", 42).Update("cost_ratio", tc.channelRate).Error)
+			var poll model.Task
+			require.NoError(t, model.DB.First(&poll, task.ID).Error)
+			poll.Status = model.TaskStatusSuccess
+			if tc.res == "" {
+				poll.Status = model.TaskStatusFailure
+			}
+			result := &relaycommon.TaskInfo{Status: string(poll.Status), UsageFacts: map[string]any{"resolution": tc.res, "tokens": tc.tokens}}
+			won, err := commitTerminalTask(t.Context(), &mockAdaptor{}, &poll, task.Status, result)
+			require.NoError(t, err)
+			require.True(t, won)
+			if poll.Status == model.TaskStatusFailure {
+				won, err = commitTerminalTask(t.Context(), &mockAdaptor{}, &poll, task.Status, result)
+				require.NoError(t, err)
+				assert.False(t, won)
+				assert.EqualValues(t, 2, countLogs(t))
+			}
+			model.SaveQuotaDataCache()
+			var stored model.Task
+			require.NoError(t, model.DB.First(&stored, task.ID).Error)
+			assert.Equal(t, tc.charge, stored.Quota)
+			assert.Equal(t, tc.charge, 100_000-getUserQuota(t, 36))
+			assert.Equal(t, tc.charge, 100_000-getTokenRemainQuota(t, 1))
+			var bill int64
+			require.NoError(t, model.DB.Model(&model.CustomerBillEvent{}).Select("COALESCE(sum(quota), 0)").Scan(&bill).Error)
+			assert.EqualValues(t, tc.charge, bill)
+			var sum struct{ N, Q, S, C int }
+			require.NoError(t, model.DB.Model(&model.QuotaData{}).Select("sum(count) as n, sum(quota) as q, sum(standard_quota) as s, sum(cost_quota) as c").Scan(&sum).Error)
+			count := 1
+			if tc.charge > pre {
+				count++
+			}
+			// Only top-ups increase the dashboard count and gross consumption.
+			assert.Equal(t, []int{count, max(pre, tc.charge), tc.standard, tc.cost}, []int{sum.N, sum.Q, sum.S, sum.C})
+			if tc.charge == pre && poll.Status == model.TaskStatusSuccess {
+				assert.EqualValues(t, 1, countLogs(t))
+				return
+			}
+			log := getLastLog(t)
+			require.NotNil(t, log)
+			assert.Equal(t, new(tc.standard-4600), log.StandardQuota)
+			assert.Equal(t, new(tc.cost-2392), log.CostQuota)
+			if tc.charge < pre || poll.Status == model.TaskStatusFailure {
+				assert.Equal(t, model.LogTypeRefund, log.Type)
+				assert.Equal(t, pre-tc.charge, log.Quota)
+			}
+			if tc.res == "1080p" {
+				var other map[string]any
+				require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+				assert.Equal(t, tc.res, other["usage_facts"].(map[string]any)["resolution"])
+				assert.NotContains(t, other, "channel_cost_ratio")
+				assert.Equal(t, .5, other["group_ratio"])
+				assert.Equal(t, .6, stored.PrivateData.BillingContext.GroupRatio)
+			}
+		})
+	}
+}
+
+func TestTaskRefundUsesSubmissionLogPolicy(t *testing.T) {
+	original := common.LogConsumeEnabled
+	t.Cleanup(func() { common.LogConsumeEnabled = original })
+	t.Run("free task with no booked cost", func(t *testing.T) {
+		truncate(t)
+		seedChannel(t, 42)
+		common.LogConsumeEnabled = false
+		task := makeTask(36, 42, 0, 0, BillingSourceWallet, 0)
+		task.PrivateData.BillingContext.CostSnapshot = model.NewTaskCostSnapshot(42, dto.ChannelOtherSettings{}, "test-model", 100, nil)
+		require.NoError(t, task.Insert())
+		common.LogConsumeEnabled = true
+		from := task.Status
+		task.Status = model.TaskStatusFailure
+		won, err := refundTaskQuota(t.Context(), task, &from, "failure")
+		require.NoError(t, err)
+		require.True(t, won)
+		assert.Zero(t, countLogs(t))
+	})
+	for _, tc := range []struct {
+		name                   string
+		submit, refund, credit bool
+	}{
+		{"enabled then disabled", true, false, false},
+		{"disabled then enabled", false, true, false},
+		{"credit repaid before refund", false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			truncate(t)
+			if tc.credit {
+				seedUser(t, 36, 0)
+				require.NoError(t, model.DB.Model(&model.User{Id: 36}).Update("credit_limit", 1000).Error)
+			} else {
+				seedUser(t, 36, 80)
+			}
+			seedChannel(t, 42)
+			common.LogConsumeEnabled = tc.submit
+			task := makeTask(36, 42, 80, 0, BillingSourceWallet, 0)
+			task.PrivateData.BillingContext.GroupRatio = .8
+			task.PrivateData.BillingContext.CostSnapshot = model.NewTaskCostSnapshot(42, dto.ChannelOtherSettings{}, "test-model", 100, nil)
+			require.NoError(t, task.InsertWithWalletSettlement(t.Context(), 0, 0, ""))
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
+			LogTaskConsumption(ctx, &relaycommon.RelayInfo{
+				UserId: 36, OriginModelName: "test-model", UsingGroup: task.Group, CreditConsumed: task.PrivateData.CreditConsumed,
+				ChannelMeta: &relaycommon.ChannelMeta{ChannelId: 42}, TaskRelayInfo: &relaycommon.TaskRelayInfo{},
+				PriceData: types.PriceData{Quota: 80, StandardQuota: 100, GroupRatioInfo: types.GroupRatioInfo{GroupRatio: .8}},
+			}, task)
+			if tc.credit {
+				require.Equal(t, 80, task.PrivateData.CreditConsumed)
+				order := model.TopUp{UserId: 36, TradeNo: "log-policy", Amount: 80, PaymentProvider: model.PaymentProviderCreem, Status: common.TopUpStatusPending}
+				require.NoError(t, order.Insert())
+				require.NoError(t, model.ManualCompleteTopUp(order.TradeNo, ""))
+			}
+			common.LogConsumeEnabled = tc.refund
+			var poll model.Task
+			require.NoError(t, model.DB.First(&poll, task.ID).Error)
+			require.True(t, RefundTaskQuota(t.Context(), &poll, "failure"))
+			assert.Equal(t, 80, getUserQuota(t, 36))
+			refund := getLastLog(t)
+			require.NotNil(t, refund)
+			assert.Equal(t, model.LogTypeRefund, refund.Type)
+			if tc.submit || tc.credit {
+				assert.Equal(t, new(-100), refund.CostQuota)
+			} else {
+				assert.EqualValues(t, 1, countLogs(t))
+				assert.Nil(t, refund.CostQuota)
+			}
+		})
+	}
+}
+
+func TestTaskTokenSettlementReadsCurrentRates(t *testing.T) {
+	oldModel, oldRoute := ratio_setting.ModelRatio2JSONString(), ratio_setting.GroupRatio2JSONString()
+	oldGroups, oldRules := ratio_setting.GroupGroupRatio2JSONString(), ratio_setting.GroupModelRatiosJSON()
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(oldModel))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(oldRoute))
+		require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(oldGroups))
+		require.NoError(t, ratio_setting.UpdateGroupModelRatios(oldRules))
+	})
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"video":0.9}`))
+	require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(`{"client":{"video":0.8}}`))
+	const sameRate = `{"client":{"video":{"test-model":{"ratio":0.9}}}}`
+	for _, tc := range []struct {
+		name, rules        string
+		purchase           bool
+		tokens, want, cost int
+	}{
+		{"no overrides", `{}`, false, 200, 180, 65},
+		{"same live rate via model", sameRate, false, 200, 180, 65},
+		{"original route", `{}`, true, 200, 180, 65},
+		{"other model", `{"client":{"video":{"other":{"ratio":0.4}}}}`, true, 200, 180, 65},
+		{"customer and actual route", `{"client":{"video":{"test-model":{"ratio":0.7}}}}`, true, 200, 140, 39},
+		{"unchanged charge", `{"client":{"video":{"test-model":{"ratio":0.4}}}}`, true, 200, 80, 0},
+		// The native top-up is round(round((90 - 80) / .8) * .52) = 7.
+		{"channel purchase", sameRate, false, 100, 90, 7},
+		{"same model purchase", sameRate, true, 100, 90, 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			truncate(t)
+			seedUser(t, 36, 1000)
+			require.NoError(t, model.DB.Model(&model.User{Id: 36}).Update("group", "client").Error)
+			seedChannel(t, 42)
+			require.NoError(t, model.DB.Model(&model.Channel{Id: 42}).Update("cost_ratio", .52).Error)
+			task := makeTask(36, 42, 80, 0, BillingSourceWallet, 0)
+			task.Group = "video"
+			bc := task.PrivateData.BillingContext
+			bc.ModelRatio, bc.GroupRatio, bc.UserGroup = 1, .8, "client"
+			bc.CostSnapshot = model.NewTaskCostSnapshot(42, dto.ChannelOtherSettings{}, "test-model", 100, nil)
+			require.NoError(t, task.InsertWithWalletSettlement(t.Context(), 0, 0, ""))
+			require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"test-model":1}`))
+			require.NoError(t, ratio_setting.UpdateGroupModelRatios(tc.rules))
+			if tc.purchase {
+				require.NoError(t, model.DB.Model(&model.Channel{Id: 42}).Update("settings", `{"model_cost_ratios":{"test-model":{"ratio":0.52}}}`).Error)
+			}
+			from := task.Status
+			task.Status = model.TaskStatusSuccess
+			won, err := commitTerminalTask(t.Context(), &mockAdaptor{}, task, from, &relaycommon.TaskInfo{Status: model.TaskStatusSuccess, TotalTokens: tc.tokens})
+			require.NoError(t, err)
+			require.True(t, won)
+			assert.Equal(t, tc.want, 1000-getUserQuota(t, 36))
+			if tc.want == 80 {
+				assert.Zero(t, countLogs(t))
+				return
+			}
+			log := getLastLog(t)
+			require.NotNil(t, log)
+			assert.Equal(t, new(tc.cost), log.CostQuota)
+		})
+	}
+
+	t.Run("only the submitted customer and model can override the route", func(t *testing.T) {
+		truncate(t)
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"test-model":1}`))
+		task := makeTask(36, 42, 80, 0, BillingSourceWallet, 0)
+		task.Group = "video"
+		const discount = `{"client":{"video":{"test-model":{"ratio":0.3}}}}`
+		for _, tc := range []struct {
+			customer, rules string
+			tokens, want    int
+		}{
+			{"", discount, 200, 180},
+			{"other", discount, 200, 180},
+			{"other", discount, 50, 45},
+			{"client", discount, 200, 60},
+			{"client", `{"client":{"other":{"test-model":{"ratio":0.3}}}}`, 50, 45},
+		} {
+			require.NoError(t, ratio_setting.UpdateGroupModelRatios(tc.rules))
+			task.PrivateData.BillingContext.UserGroup = tc.customer
+			amount, _, _ := taskQuotaByTokens(task, tc.tokens)
+			assert.Equal(t, tc.want, amount, "customer %q", tc.customer)
+		}
+	})
+}
+
+func TestTaskSettlementRetryAfterStatusWriteFailure(t *testing.T) {
+	truncate(t)
+	seedUser(t, 36, 1000)
+	seedToken(t, 1, 36, "retry-task", 1000)
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", 36).Update("customer_billing_started_at", 1).Error)
+	task := makeTask(36, 0, 100, 1, BillingSourceWallet, 0)
+	task.PrivateData.BillingContext.TieredSnapshot = &billingexpr.BillingSnapshot{ExprString: `tier("base",u("tokens") * 1)`, TaskUsageBilling: true, GroupRatio: 1, QuotaPerUnit: 1}
+	task.PrivateData.BillingContext.CostSnapshot = &model.TaskCostSnapshot{Ratio: .5, StandardQuota: 100}
+	require.NoError(t, task.InsertWithWalletSettlement(t.Context(), 0, 0, "retry-task"))
+	from := task.Status
+	task.Status = model.TaskStatusSuccess
+	result := &relaycommon.TaskInfo{Status: model.TaskStatusSuccess, UsageFacts: map[string]any{"tokens": float64(50), "seconds": float64(4)}}
+	fault := errors.New("status write failed")
+	callback := model.DB.Callback().Update()
+	require.NoError(t, callback.Before("gorm:update").Register("test:status", func(tx *gorm.DB) {
+		if tx.Statement.Table == "tasks" {
+			tx.AddError(fault)
+		}
+	}))
+	won, err := commitTerminalTask(t.Context(), &mockAdaptor{}, task, from, result)
+	require.NoError(t, callback.Remove("test:status"))
+	require.ErrorIs(t, err, fault)
+	assert.False(t, won)
+	assert.Zero(t, countLogs(t))
+	assert.Equal(t, 900, getTokenRemainQuota(t, 1))
+	assert.Equal(t, 900, getUserQuota(t, 36))
+
+	pending := model.GetAllUnFinishSyncTasks(10)
+	require.Len(t, pending, 1)
+	require.Equal(t, from, pending[0].Status)
+	require.Equal(t, 100, pending[0].Quota)
+	adaptor := &scriptedPollingAdaptor{parse: result}
+	require.NoError(t, updateVideoSingleTask(t.Context(), adaptor, &model.Channel{}, "upstream", map[string]*model.Task{"upstream": pending[0]}))
+	won, err = commitTerminalTask(t.Context(), &mockAdaptor{}, task, from, result)
+	require.NoError(t, err)
+	assert.False(t, won)
+	assert.Equal(t, 950, getUserQuota(t, 36))
+	assert.Equal(t, 950, getTokenRemainQuota(t, 1))
+	var bill struct{ Charged, Duration int64 }
+	require.NoError(t, model.DB.Model(&model.CustomerBillEvent{}).Select("sum(quota) as charged, sum(seconds) as duration").Scan(&bill).Error)
+	assert.EqualValues(t, 50, bill.Charged)
+	assert.EqualValues(t, 4, bill.Duration)
+	require.EqualValues(t, 1, countLogs(t))
+	cost := getLastLog(t).CostQuota
+	require.NotNil(t, cost)
+	assert.Equal(t, -25, *cost)
 }

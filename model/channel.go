@@ -1257,6 +1257,9 @@ func (channel *Channel) ValidateSettings() error {
 			return err
 		}
 	}
+	if err := channelOtherSettings.ModelCostRatios.Validate(); err != nil {
+		return common.NewMessage("Invalid model discount")
+	}
 	if err := channelOtherSettings.ValidateToolLossPolicy(); err != nil {
 		return err
 	}

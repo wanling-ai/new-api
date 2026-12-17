@@ -18,6 +18,8 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { z } from 'zod'
 
+import type { ModelDiscounts } from '@/features/model-pricing/model-discounts'
+
 // ============================================================================
 // Channel Schema & Types
 // ============================================================================
@@ -138,6 +140,7 @@ export interface ChannelSettings {
 }
 
 export interface ChannelOtherSettings {
+  model_cost_ratios?: ModelDiscounts
   azure_responses_version?: string
   vertex_key_type?: 'json' | 'api_key'
   vertex_project_id?: string

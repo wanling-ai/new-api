@@ -1,6 +1,7 @@
 package model
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +9,8 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 
 	"gorm.io/gorm"
 )
@@ -29,29 +32,79 @@ type consumeCostAccounting struct {
 	CostQuota     int
 }
 
-// newConsumeCostAccounting snapshots the channel cost ratio into the log's
-// admin_info so later ratio changes never rewrite history.
-func newConsumeCostAccounting(channelId int, standardQuota int, other *LogOther) consumeCostAccounting {
-	standardQuota = max(standardQuota, 0)
-	channel := channelCostConfig(channelId)
+// Refunds use the amount and purchase rate booked at submission.
+type TaskCostSnapshot struct {
+	StandardQuota int     `json:"standard_quota"`
+	Ratio         float64 `json:"ratio"`
+	LogDisabled   bool    `json:"log_disabled,omitempty"`
+}
+
+// The submission and its reversal must use the same consume-log policy.
+func (s *TaskCostSnapshot) logEnabled() bool {
+	if s == nil {
+		return common.LogConsumeEnabled
+	}
+	return !s.LogDisabled
+}
+
+func (channel *Channel) purchaseRatio(rules dto.ModelDiscounts, name, tier string, snap *billingexpr.BillingSnapshot) float64 {
 	if channel.GetCostMode() == ChannelCostModeFixedMonthly {
-		// Subscription accounts cost a fixed monthly amount that the
-		// dashboard amortizes per day; a request adds no usage cost.
+		return 0
+	}
+	ratio := channel.GetCostRatio()
+	rule := billingexpr.BindDiscount(rules, name, ratio)
+	if rule == nil {
+		return ratio
+	}
+	if snap != nil {
+		return billingexpr.ResolveDiscount(billingexpr.ActiveDiscount(rule, snap.ExprString), snap.EstimatedTier, snap.UsageFacts)
+	}
+	return billingexpr.ResolveDiscount(rule, tier, nil)
+}
+
+func NewTaskCostSnapshot(channelID int, settings dto.ChannelOtherSettings, model string, standard int, snap *billingexpr.BillingSnapshot) *TaskCostSnapshot {
+	ratio := channelCostConfig(channelID).purchaseRatio(settings.ModelCostRatios, model, "", snap)
+	return &TaskCostSnapshot{StandardQuota: max(0, standard), Ratio: ratio, LogDisabled: !common.LogConsumeEnabled}
+}
+
+// Zero denotes fixed monthly accounting. Only administrators see the purchase rate.
+func newConsumeCostAccounting(ratio float64, standard int, other *LogOther) consumeCostAccounting {
+	if ratio == 0 {
 		other.SetAdmin("cost_mode", ChannelCostModeFixedMonthly)
-		return consumeCostAccounting{StandardQuota: standardQuota}
+	} else {
+		other.SetAdmin("cost_mode", ChannelCostModeRatio)
+		other.SetAdmin("channel_cost_ratio", ratio)
 	}
-	costRatio := channel.GetCostRatio()
-	other.SetAdmin("cost_mode", ChannelCostModeRatio)
-	other.SetAdmin("channel_cost_ratio", costRatio)
-	return consumeCostAccounting{
-		StandardQuota: standardQuota,
-		CostQuota:     common.QuotaRound(float64(standardQuota) * costRatio),
+	return consumeCostAccounting{StandardQuota: standard, CostQuota: common.QuotaRound(float64(standard) * ratio)}
+}
+
+func (p RecordTaskBillingLogParams) taskCost(other *LogOther) consumeCostAccounting {
+	var snap *billingexpr.BillingSnapshot
+	if bc := p.TaskBilling; bc != nil {
+		if basis := bc.CostSnapshot; p.LogType == LogTypeRefund && basis != nil {
+			// Cap the reversal at the booked amount and preserve its rounding.
+			remaining := max(0, basis.StandardQuota-p.StandardQuota)
+			adjustment := newConsumeCostAccounting(basis.Ratio, remaining, other)
+			adjustment.StandardQuota -= basis.StandardQuota
+			adjustment.CostQuota -= common.QuotaRound(float64(basis.StandardQuota) * basis.Ratio)
+			return adjustment
+		}
+		snap = bc.TieredSnapshot
 	}
+	// Top-ups use the current channel rate.
+	channel := channelCostConfig(p.ChannelId, "settings")
+	var settings dto.ChannelOtherSettings
+	if channel.OtherSettings != "" && common.UnmarshalJsonStr(channel.OtherSettings, &settings) != nil {
+		common.SysError(fmt.Sprintf("failed to read cost settings for channel %d", p.ChannelId))
+		settings.ModelCostRatios = nil
+	}
+	ratio := channel.purchaseRatio(settings.ModelCostRatios, p.ModelName, "", snap)
+	return newConsumeCostAccounting(ratio, max(0, p.StandardQuota), other)
 }
 
 // channelCostConfig returns the cost settings of a channel; an unknown
 // channel counts as ratio mode with ratio 1.
-func channelCostConfig(channelId int) *Channel {
+func channelCostConfig(channelId int, extra ...string) *Channel {
 	if channelId <= 0 {
 		return &Channel{}
 	}
@@ -61,7 +114,7 @@ func channelCostConfig(channelId int) *Channel {
 		}
 	}
 	var channel Channel
-	if err := DB.Model(&Channel{}).Select("id, type, cost_ratio, cost_mode").Where("id = ?", channelId).Take(&channel).Error; err != nil {
+	if err := DB.Model(&Channel{}).Select(append([]string{"id", "type", "cost_ratio", "cost_mode"}, extra...)).Where("id = ?", channelId).Take(&channel).Error; err != nil {
 		return &Channel{}
 	}
 	return &channel
@@ -93,6 +146,37 @@ func UpdateChannelCostSettings(channel *Channel, provided map[string]any) error 
 		case "cost_effective_to":
 			updates[field] = channel.CostEffectiveTo
 		}
+	}
+	if rules, ok := provided["model_cost_ratios"].(dto.ModelDiscounts); ok {
+		// Cost-only operators never submit the sensitive settings object.
+		// Merge into the latest stored copy, preserving unknown fields verbatim.
+		return DB.Transaction(func(tx *gorm.DB) error {
+			var current Channel
+			if err := lockForUpdate(tx).Select("settings").First(&current, channel.Id).Error; err != nil {
+				return err
+			}
+			var settings map[string]common.RawMessage
+			if err := common.UnmarshalJsonStr(cmp.Or(current.OtherSettings, "{}"), &settings); err != nil {
+				return err
+			}
+			if settings == nil {
+				settings = make(map[string]common.RawMessage)
+			}
+			delete(settings, "model_cost_ratios")
+			if len(rules) > 0 {
+				raw, err := common.Marshal(rules)
+				if err != nil {
+					return err
+				}
+				settings["model_cost_ratios"] = raw
+			}
+			raw, err := common.Marshal(settings)
+			if err != nil {
+				return err
+			}
+			updates["settings"] = string(raw)
+			return tx.Model(&Channel{}).Where("id = ?", channel.Id).Updates(updates).Error
+		})
 	}
 	if len(updates) == 0 {
 		return nil

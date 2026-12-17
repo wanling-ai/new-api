@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/shopspring/decimal"
 )
 
@@ -16,9 +18,20 @@ const (
 )
 
 type GroupRatioInfo struct {
+	ModelDiscount     *dto.ModelDiscount `json:"-"`
 	GroupRatio        float64
 	GroupSpecialRatio float64
 	HasSpecialRatio   bool
+}
+
+func (g *GroupRatioInfo) ApplyModelDiscount(tier string, facts map[string]any) {
+	if g.ModelDiscount != nil {
+		g.SetSpecialRatio(billingexpr.ResolveDiscount(g.ModelDiscount, tier, facts))
+	}
+}
+
+func (g *GroupRatioInfo) SetSpecialRatio(ratio float64) {
+	g.GroupRatio, g.GroupSpecialRatio, g.HasSpecialRatio = ratio, ratio, true
 }
 
 type PriceData struct {

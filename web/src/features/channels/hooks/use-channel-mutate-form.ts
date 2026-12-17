@@ -103,6 +103,9 @@ export function useChannelMutateForm(props: UseChannelMutateFormParams) {
 
         const response = await updateChannel(props.currentRow.id, {
           ...payloadWithKeyMode,
+          ...(!canEditSensitive && data.model_cost_ratios
+            ? { model_cost_ratios: data.model_cost_ratios }
+            : {}),
           ...(canEditSensitive && props.isMultiKeyChannel
             ? { multi_key_mode: data.multi_key_type }
             : {}),

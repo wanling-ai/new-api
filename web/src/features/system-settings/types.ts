@@ -30,6 +30,7 @@ export type SystemOptionsResponse = {
 }
 
 export type UpdateOptionRequest = {
+  group_model_ratios?: string
   key: string
   value: string | boolean | number
 }
@@ -301,6 +302,7 @@ export type BillingSettings = {
   GroupRatio: string
   UserUsableGroups: string
   GroupGroupRatio: string
+  GroupModelRatios: string
   AutoGroups: string
   MaxTokenAutoGroups: number
   DefaultUseAutoGroup: boolean

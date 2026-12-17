@@ -79,6 +79,11 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import {
+  ModelDiscountEditor,
+  type GroupModelRatios,
+  type ModelDiscounts,
+} from '@/features/model-pricing/model-discounts'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 
@@ -99,6 +104,7 @@ type GroupRatioVisualEditorProps = {
   topupGroupRatio: string
   userUsableGroups: string
   groupGroupRatio: string
+  groupModelRatios?: string
   autoGroups: string
   maxTokenAutoGroupsField: ReactNode
   groupSpecialUsableGroup: string
@@ -274,6 +280,7 @@ export const GroupRatioVisualEditor = memo(function GroupRatioVisualEditor({
   topupGroupRatio,
   userUsableGroups,
   groupGroupRatio,
+  groupModelRatios = '{}',
   autoGroups,
   maxTokenAutoGroupsField,
   groupSpecialUsableGroup,
@@ -378,6 +385,7 @@ export const GroupRatioVisualEditor = memo(function GroupRatioVisualEditor({
         <GroupOverrideRules
           registry={registry}
           groupGroupRatio={groupGroupRatio}
+          groupModelRatios={groupModelRatios}
           onChange={onChange}
         />
       </TabsContent>
@@ -790,12 +798,14 @@ type GroupOverride = {
 type GroupOverrideRulesProps = {
   registry: RegistryEntry[]
   groupGroupRatio: string
+  groupModelRatios: string
   onChange: (field: string, value: string) => void
 }
 
 function GroupOverrideRules({
   registry,
   groupGroupRatio,
+  groupModelRatios,
   onChange,
 }: GroupOverrideRulesProps) {
   const { t } = useTranslation()
@@ -818,6 +828,33 @@ function GroupOverrideRules({
     for (const entry of registry) map.set(entry.name, entry.ratio)
     return map
   }, [registry])
+
+  const discounts = useMemo(
+    () =>
+      safeJsonParse<GroupModelRatios>(groupModelRatios, {
+        fallback: {},
+        silent: true,
+      }) ?? {},
+    [groupModelRatios]
+  )
+  const setDiscounts = useCallback(
+    (
+      customer: string,
+      group?: string,
+      rules?: ModelDiscounts,
+      previous?: string
+    ) => {
+      const next = { ...discounts }
+      const groups = { ...next[customer] }
+      if (previous) delete groups[previous]
+      if (group && rules && Object.keys(rules).length) groups[group] = rules
+      else if (group) delete groups[group]
+      if (group && Object.keys(groups).length) next[customer] = groups
+      else delete next[customer]
+      onChange('GroupModelRatios', JSON.stringify(next, null, 2))
+    },
+    [discounts, onChange]
+  )
 
   const groupGroupRatioList = useMemo(() => {
     const map = parseNestedRatioMap(groupGroupRatio)
@@ -852,9 +889,10 @@ function GroupOverrideRules({
     (userGroup: string) => {
       const map = parseNestedRatioMap(groupGroupRatio)
       delete map[userGroup]
+      if (discounts[userGroup]) setDiscounts(userGroup)
       emitMap(map)
     },
-    [groupGroupRatio, emitMap]
+    [groupGroupRatio, emitMap, discounts, setDiscounts]
   )
 
   const handleOverrideAdd = useCallback((userGroup: string) => {
@@ -881,12 +919,16 @@ function GroupOverrideRules({
       }
       if (oldTargetGroup && oldTargetGroup !== targetGroup) {
         delete map[overrideUserGroup][oldTargetGroup]
+        const old = discounts[overrideUserGroup]?.[oldTargetGroup]
+        if (old) {
+          setDiscounts(overrideUserGroup, targetGroup, old, oldTargetGroup)
+        }
       }
       map[overrideUserGroup][targetGroup] = ratio
       emitMap(map)
       setOverrideDialogOpen(false)
     },
-    [overrideUserGroup, groupGroupRatio, emitMap]
+    [overrideUserGroup, groupGroupRatio, emitMap, discounts, setDiscounts]
   )
 
   const handleOverrideDelete = useCallback(
@@ -894,13 +936,16 @@ function GroupOverrideRules({
       const map = parseNestedRatioMap(groupGroupRatio)
       if (map[userGroup]) {
         delete map[userGroup][targetGroup]
+        if (discounts[userGroup]?.[targetGroup]) {
+          setDiscounts(userGroup, targetGroup)
+        }
         if (Object.keys(map[userGroup]).length === 0) {
           delete map[userGroup]
         }
       }
       emitMap(map)
     },
-    [groupGroupRatio, emitMap]
+    [groupGroupRatio, emitMap, discounts, setDiscounts]
   )
 
   return (
@@ -1047,6 +1092,31 @@ function GroupOverrideRules({
                                     </span>
                                   )
                                 },
+                              },
+                              {
+                                id: 'model-discounts',
+                                header: t('Model discounts'),
+                                cell: (override) => (
+                                  <ModelDiscountEditor
+                                    title={t('Model discounts')}
+                                    group={override.targetGroup}
+                                    scope={`${userGroupData.userGroup} → ${
+                                      override.targetGroup
+                                    }`}
+                                    rules={
+                                      discounts[userGroupData.userGroup]?.[
+                                        override.targetGroup
+                                      ] ?? {}
+                                    }
+                                    onChange={(rules) =>
+                                      setDiscounts(
+                                        userGroupData.userGroup,
+                                        override.targetGroup,
+                                        rules
+                                      )
+                                    }
+                                  />
+                                ),
                               },
                               {
                                 id: 'actions',

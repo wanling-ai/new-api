@@ -90,6 +90,12 @@ func logQuotaDataCache(quotaData *QuotaData) {
 }
 
 func LogQuotaData(params QuotaDataLogParams) {
+	params.StandardQuota = max(0, params.StandardQuota)
+	params.CostQuota = max(0, params.CostQuota)
+	logQuotaData(params, 1)
+}
+
+func logQuotaData(params QuotaDataLogParams, count int) {
 	// 只精确到小时
 	createdAt := params.CreatedAt - (params.CreatedAt % 3600)
 	quotaData := &QuotaData{
@@ -101,13 +107,13 @@ func LogQuotaData(params QuotaDataLogParams) {
 		TokenID:             params.TokenID,
 		ChannelID:           params.ChannelID,
 		NodeName:            params.NodeName,
-		Count:               1,
+		Count:               count,
 		Quota:               params.Quota,
 		TokenUsed:           params.TokenUsed,
 		CacheReadTokens:     max(0, params.CacheReadTokens),
 		CacheCreationTokens: max(0, params.CacheCreationTokens),
-		StandardQuota:       new(max(0, params.StandardQuota)),
-		CostQuota:           new(max(0, params.CostQuota)),
+		StandardQuota:       new(params.StandardQuota),
+		CostQuota:           new(params.CostQuota),
 	}
 
 	CacheQuotaDataLock.Lock()

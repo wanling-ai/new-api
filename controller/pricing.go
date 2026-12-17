@@ -7,6 +7,8 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -44,14 +46,33 @@ func GetPricing(c *gin.Context) {
 	usableGroup := service.GetUserUsableGroups(userGroup)
 	pricing := filterPricingByUsableGroups(model.GetPricing(), usableGroup)
 	groupRatio := ratio_setting.GetGroupRatioCopy()
+	discounts := make(map[string]dto.ModelDiscounts)
 	for group := range groupRatio {
 		if _, ok := usableGroup[group]; !ok {
 			delete(groupRatio, group)
 			continue
 		}
 		if userGroup != "" {
-			if ratio, ok := ratio_setting.GetGroupGroupRatio(userGroup, group); ok {
+			if ratio, rules, ok := ratio_setting.GetGroupPricing(userGroup, group); ok {
 				groupRatio[group] = ratio
+				if len(rules) > 0 {
+					discounts[group] = rules
+				}
+			}
+		}
+	}
+
+	// Never publish another customer's overrides or the channel's purchase terms.
+	if len(discounts) > 0 {
+		for i := range pricing {
+			item := &pricing[i]
+			for _, group := range item.EnableGroup {
+				if rule := billingexpr.BindDiscount(discounts[group], item.ModelName, groupRatio[group]); rule != nil {
+					if item.ModelDiscounts == nil {
+						item.ModelDiscounts = make(map[string]dto.ModelDiscount)
+					}
+					item.ModelDiscounts[group] = *rule
+				}
 			}
 		}
 	}

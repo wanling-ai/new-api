@@ -72,6 +72,8 @@ import {
   getDynamicPriceEntries,
   getDynamicPriceUnitLabelKey,
   getDynamicPricingSummary,
+  getTaskExamplePrices,
+  getTierRatio,
   getDynamicPricingTiers,
   getTaskUsageQuantityUnitLabelKey,
   isDynamicPricingModel,
@@ -86,11 +88,7 @@ import {
   withPluginPricing,
 } from '../lib/plugin-pricing'
 import { formatFixedPrice, formatGroupPrice } from '../lib/price'
-import {
-  evaluateTaskUsageExamples,
-  getTaskEnumFields,
-  getTaskNumberFields,
-} from '../lib/task-expr'
+import { getTaskEnumFields, getTaskNumberFields } from '../lib/task-expr'
 import { getTaskPricingDisplayTiers } from '../lib/task-matrix-display'
 import {
   hasSimpleTaskPricing,
@@ -1145,12 +1143,7 @@ function ProviderGroupPricingSection(
   )
 
   if (isDynamicPricingModel(props.model)) {
-    const dynamicTiers = props.model.billing_usage_schema
-      ? getTaskPricingDisplayTiers(
-          props.model.billing_expr,
-          props.model.billing_usage_schema
-        )
-      : getDynamicPricingTiers(props.model)
+    const dynamicTiers = getDynamicPricingTiers(props.model, true)
     const hasRequestPrice = dynamicTiers.some(
       (tier) => !('unitPrices' in tier) && tier.billingUnit === 'request'
     )
@@ -1187,37 +1180,16 @@ function ProviderGroupPricingSection(
       )
     }
 
-    const usageExampleRows = evaluateTaskUsageExamples(
-      props.model.billing_expr,
-      props.model.billing_usage_schema,
-      props.model.billing_usage_examples
-    )
-    const priceFields = getDynamicPriceFields(dynamicTiers, {
+    const baseExamples = getTaskExamplePrices(props.model)
+    const priceOptions = {
       modelName: props.model.model_name,
       tokenUnit: props.tokenUnit,
       showRechargePrice,
       priceRate: props.priceRate,
       usdExchangeRate: props.usdExchangeRate,
-      groupRatioMultiplier: 1,
       usageSchema: props.model.billing_usage_schema,
-    })
-    const formattedPricesByGroup = new Map(
-      availableGroups.map((group) => {
-        const ratio = props.groupRatio[group] || 1
-        return [
-          group,
-          getDynamicFormattedPricesByTier(dynamicTiers, {
-            modelName: props.model.model_name,
-            tokenUnit: props.tokenUnit,
-            showRechargePrice,
-            priceRate: props.priceRate,
-            usdExchangeRate: props.usdExchangeRate,
-            groupRatioMultiplier: ratio,
-            usageSchema: props.model.billing_usage_schema,
-          }),
-        ] as const
-      })
-    )
+    }
+    const priceFields = getDynamicPriceFields(dynamicTiers, priceOptions)
 
     return (
       <section>
@@ -1227,17 +1199,27 @@ function ProviderGroupPricingSection(
         <AutoGroupChain model={props.model} autoGroups={props.autoGroups} />
         <div className='space-y-3'>
           {availableGroups.map((group) => {
-            const ratio = props.groupRatio[group] || 1
-            const formattedPricesByTier =
-              formattedPricesByGroup.get(group) ??
-              new Map<DynamicPricingTier, Map<string, string>>()
+            const ratio = props.groupRatio[group] ?? 1
+            const ratioForTier = getTierRatio(props.model, group)
+            const options = {
+              ...priceOptions,
+              ratioForTier,
+              groupRatioMultiplier: ratioForTier ? 1 : ratio,
+            }
+            const usageExampleRows = ratioForTier
+              ? getTaskExamplePrices(props.model, ratioForTier)
+              : baseExamples
+            const formattedPricesByTier = getDynamicFormattedPricesByTier(
+              dynamicTiers,
+              options
+            )
 
             return (
               <div key={group} className='overflow-hidden rounded-lg border'>
                 <div className='bg-muted/20 flex items-center justify-between gap-3 border-b px-3 py-2'>
                   <GroupBadge group={group} size='sm' />
                   <span className='text-muted-foreground font-mono text-xs'>
-                    {ratio}x
+                    {ratioForTier ? t('Billing tier') : `${ratio}x`}
                   </span>
                 </div>
                 <StaticDataTable
@@ -1347,13 +1329,7 @@ function ProviderGroupPricingSection(
                           className: `${thClass} text-right`,
                           cellClassName: 'py-2.5 text-right font-mono',
                           cell: (row) =>
-                            `≈ ${formatTaskUsageUnitPrice(row.total, {
-                              tokenUnit: props.tokenUnit,
-                              showRechargePrice,
-                              priceRate: props.priceRate,
-                              usdExchangeRate: props.usdExchangeRate,
-                              groupRatioMultiplier: ratio,
-                            })}`,
+                            `≈ ${formatTaskUsageUnitPrice(row.total, options)}`,
                         },
                       ]}
                     />
@@ -1722,7 +1698,7 @@ export function ModelDetails() {
 
         <ModelDetailsContent
           model={model}
-          groupRatio={groupRatio || {}}
+          groupRatio={model.group_ratio ?? groupRatio ?? {}}
           usableGroup={usableGroup || {}}
           autoGroups={autoGroups || []}
           priceRate={priceRate ?? 1}

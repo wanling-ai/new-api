@@ -110,7 +110,12 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model
 		other.SetAdmin("request_plugins", info.RequestPluginSteps)
 	}
 	appendRequestPluginRecord(info, other)
+	var cost *model.TaskCostSnapshot
+	if task != nil && task.PrivateData.BillingContext != nil {
+		cost = task.PrivateData.BillingContext.CostSnapshot
+	}
 	model.RecordConsumeLog(c, info.UserId, model.RecordConsumeLogParams{
+		TaskCost:       cost,
 		CreditConsumed: info.CreditConsumed,
 		ChannelId:      info.ChannelId,
 		ModelName:      info.OriginModelName,
@@ -199,7 +204,8 @@ func taskBillingOther(task *model.Task) *model.LogOther {
 			other.SetPublic("model_ratio", bc.ModelRatio)
 		}
 		other.SetPublic("group_ratio", bc.GroupRatio)
-		if priceData := taskBillingContextPriceData(bc); priceData != nil {
+		priceData := taskBillingContextPriceData(bc)
+		if priceData != nil {
 			for k, v := range priceData.OtherRatios() {
 				if !other.SetPublic(k, v) {
 					common.SysError(common.LogText("task billing other ratio key rejected: %s", k))
@@ -207,6 +213,10 @@ func taskBillingOther(task *model.Task) *model.LogOther {
 			}
 		}
 		if snap := bc.TieredSnapshot; snap != nil {
+			// Log the matched sale rate without changing the frozen adjustment divisor.
+			if snap.ModelDiscount != nil {
+				other.SetPublic("group_ratio", snap.GroupRatioFor(snap.EstimatedTier, snap.UsageFacts))
+			}
 			other.SetPublic("billing_mode", "tiered_expr")
 			other.SetPublic("expr_b64", base64.StdEncoding.EncodeToString([]byte(snap.ExprString)))
 			other.SetPublic("matched_tier", snap.EstimatedTier)
@@ -214,7 +224,7 @@ func taskBillingOther(task *model.Task) *model.LogOther {
 				other.SetPublic("usage_facts", snap.UsageFacts)
 			}
 			setTaskImageCount(other, snap.UsageFacts["image_count"])
-		} else if priceData := taskBillingContextPriceData(bc); priceData != nil {
+		} else if priceData != nil {
 			setTaskImageCount(other, priceData.OtherRatios()["image_count"])
 		}
 	}
@@ -315,8 +325,16 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 func refundTaskQuota(ctx context.Context, task *model.Task, from *model.TaskStatus, reason string) (bool, error) {
 	quota := task.Quota
 	if quota <= 0 {
-		if from != nil {
-			return task.UpdateWithStatus(*from)
+		if from == nil {
+			return true, nil
+		}
+		won, err := task.UpdateWithStatus(*from)
+		bc := task.PrivateData.BillingContext
+		if err != nil || !won || bc == nil {
+			return won, err
+		}
+		if cost := bc.CostSnapshot; cost != nil && !cost.LogDisabled && cost.StandardQuota > 0 {
+			recordTaskRefund(task, 0, 0, reason)
 		}
 		return true, nil
 	}
@@ -353,12 +371,17 @@ func refundTaskQuota(ctx context.Context, task *model.Task, from *model.TaskStat
 }
 
 func recordTaskRefund(task *model.Task, quota, creditRefund int, reason string) {
-	model.UpdateUserUsedQuota(task.UserId, -quota)
-	model.UpdateChannelUsedQuota(task.ChannelId, -quota)
+	if quota > 0 {
+		model.UpdateUserUsedQuota(task.UserId, -quota)
+		model.UpdateChannelUsedQuota(task.ChannelId, -quota)
+	}
 	other := taskBillingOther(task)
 	other.SetPublic("task_id", task.TaskID)
 	other.SetPublic("reason", reason)
 	model.RecordTaskBillingLog(model.RecordTaskBillingLogParams{
+		TaskBilling:    task.PrivateData.BillingContext,
+		StandardQuota:  taskStandardQuota(task, quota, 0),
+		NodeName:       task.PrivateData.NodeName,
 		CreditConsumed: creditRefund,
 		UserId:         task.UserId,
 		LogType:        model.LogTypeRefund,
@@ -438,6 +461,7 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 		attachQuotaSaturationToOther(other, clamp)
 	}
 	model.RecordTaskBillingLog(model.RecordTaskBillingLogParams{
+		TaskBilling:    task.PrivateData.BillingContext,
 		CreditConsumed: creditDelta,
 		UserId:         task.UserId,
 		LogType:        logType,
@@ -449,19 +473,21 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 		Group:          task.Group,
 		Other:          other,
 		NodeName:       task.PrivateData.NodeName,
-		StandardQuota:  standardQuotaFromGroupDelta(logQuota, taskGroupRatio(task)),
+		StandardQuota:  taskStandardQuota(task, logQuota, actualQuota),
 	})
 }
 
-// taskGroupRatio is the group ratio frozen into the task's billing context.
-// Tasks submitted before the context existed have no ratio on record; their
-// list price is taken as the charged delta (ratio 1), the same assumption the
-// historical backfill makes.
-func taskGroupRatio(task *model.Task) float64 {
-	if bc := task.PrivateData.BillingContext; bc != nil {
-		return bc.GroupRatio
+// Adjustments use the submission ratio. A full refund can reverse the exact
+// original amount even if the customer paid zero or the charge was rounded.
+func taskStandardQuota(task *model.Task, delta, remaining int) int {
+	bc := task.PrivateData.BillingContext
+	if bc == nil {
+		return standardQuotaFromGroupDelta(delta, 1)
 	}
-	return 1
+	if remaining == 0 && bc.CostSnapshot != nil {
+		return bc.CostSnapshot.StandardQuota
+	}
+	return standardQuotaFromGroupDelta(delta, bc.GroupRatio)
 }
 
 // RecalculateTaskQuotaByTokens 根据实际 token 消耗重新计费（异步差额结算）。
@@ -502,14 +528,12 @@ func taskQuotaByTokens(task *model.Task, totalTokens int) (int, *common.Message,
 		return 0, nil, nil
 	}
 
-	groupRatio := ratio_setting.GetGroupRatio(group)
-	userGroupRatio, hasUserGroupRatio := ratio_setting.GetGroupGroupRatio(group, group)
-
-	var finalGroupRatio float64
-	if hasUserGroupRatio {
-		finalGroupRatio = userGroupRatio
-	} else {
-		finalGroupRatio = groupRatio
+	finalGroupRatio := GetUserGroupRatio(group, group)
+	if bc := task.PrivateData.BillingContext; bc != nil && bc.UserGroup != "" {
+		rate, rules, _ := ratio_setting.GetGroupPricing(bc.UserGroup, group)
+		if rule := billingexpr.BindDiscount(rules, modelName, rate); rule != nil {
+			finalGroupRatio = rule.Ratio
+		}
 	}
 
 	// 计算 OtherRatios 乘积（视频折扣、时长等）

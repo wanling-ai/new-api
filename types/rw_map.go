@@ -51,6 +51,13 @@ func (m *RWMap[K, V]) AddAll(other map[K]V) {
 	}
 }
 
+// ReplaceAll takes ownership of a validated map without exposing an empty or partial state.
+func (m *RWMap[K, V]) ReplaceAll(data map[K]V) {
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+	m.data = data
+}
+
 func (m *RWMap[K, V]) Clear() {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()

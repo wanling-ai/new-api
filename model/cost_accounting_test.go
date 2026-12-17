@@ -9,6 +9,8 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -471,6 +473,29 @@ func runCostAccountingMatrix(t *testing.T, kind common.DatabaseType, db, logDB *
 	assert.Equal(t, CostSummaryRow{Count: 2, Quota: 60, StandardQuota: 40, CostQuota: 10, AccountedQuota: 60}, summary.Total)
 	require.Len(t, summary.Rows, 1)
 	assert.Equal(t, "fresh", summary.Rows[0].ChannelName)
+	// A refund reverses cost without adding a request, even after a cache flush.
+	logQuotaData(QuotaDataLogParams{UserID: 8, Username: "erin", ModelName: "n", UseGroup: "default", ChannelID: fresh.Id, CreatedAt: hour + 30, StandardQuota: -5, CostQuota: -2}, 0)
+	SaveQuotaDataCache()
+	adjusted, err := GetCostSummary(hour-7200, hour+7200, "erin", CostDimensionChannel)
+	require.NoError(t, err)
+	assert.Equal(t, CostSummaryRow{Count: 2, Quota: 60, StandardQuota: 35, CostQuota: 8, AccountedQuota: 60}, adjusted.Total)
+	fresh.OtherSettings = `{"plugin_config":{"preserved":true},"large":9007199254740993}`
+	require.NoError(t, fresh.ValidateSettings())
+	require.NoError(t, db.Model(&fresh).Update("settings", fresh.OtherSettings).Error)
+	require.NoError(t, UpdateChannelCostSettings(&fresh, map[string]any{"model_cost_ratios": dto.ModelDiscounts{"example": {Ratio: .6, Values: map[string]float64{"tier": .5}}}}))
+	var loaded Channel
+	require.NoError(t, db.First(&loaded, fresh.Id).Error)
+	assert.Contains(t, loaded.OtherSettings, "9007199254740993")
+	assert.Contains(t, loaded.OtherSettings, "preserved")
+	rule := billingexpr.BindDiscount(loaded.GetOtherSettings().ModelCostRatios, "example", 0)
+	require.NotNil(t, rule)
+	assert.Equal(t, .5, billingexpr.ResolveDiscount(rule, "tier", nil))
+	assert.Equal(t, .6, billingexpr.ResolveDiscount(rule, "other", nil))
+	require.NoError(t, UpdateChannelCostSettings(&fresh, map[string]any{"model_cost_ratios": dto.ModelDiscounts{}}))
+	require.NoError(t, db.First(&loaded, fresh.Id).Error)
+	assert.JSONEq(t, fresh.OtherSettings, loaded.OtherSettings)
+	fresh.OtherSettings = `{"model_cost_ratios":{"example":{"ratio":-1}}}`
+	require.Error(t, fresh.ValidateSettings())
 	for _, dimension := range []CostDimension{CostDimensionGroup, CostDimensionModel, CostDimensionUser} {
 		_, err := GetCostSummary(hour-7200, hour+7200, "", dimension)
 		require.NoError(t, err, dimension)
@@ -536,14 +561,17 @@ func TestFixedCostChannelLogsNoUsageCost(t *testing.T) {
 	resetCostAccountingTables(t)
 	require.NoError(t, DB.Create(&Channel{Id: 41, Name: "codex", Key: "k", Type: constant.ChannelTypeCodex, CostRatio: new(2.0)}).Error)
 	other := NewLogOther()
-	accounting := newConsumeCostAccounting(41, 500, other)
+	accounting := RecordTaskBillingLogParams{ChannelId: 41, StandardQuota: 500, LogType: LogTypeConsume}.taskCost(other)
 	assert.Equal(t, 500, accounting.StandardQuota)
 	assert.Zero(t, accounting.CostQuota)
 	assert.Equal(t, ChannelCostModeFixedMonthly, other.adminInfo["cost_mode"])
 	assert.NotContains(t, other.adminInfo, "channel_cost_ratio")
+	// A saved model discount must stay dormant after switching to fixed monthly.
+	settings := dto.ChannelOtherSettings{ModelCostRatios: dto.ModelDiscounts{"test": {Ratio: .6}}}
+	assert.Zero(t, NewTaskCostSnapshot(41, settings, "test", 500, nil).Ratio)
 
 	require.NoError(t, DB.Model(&Channel{}).Where("id = ?", 41).Update("cost_mode", ChannelCostModeRatio).Error)
-	accounting = newConsumeCostAccounting(41, 500, NewLogOther())
+	accounting = RecordTaskBillingLogParams{ChannelId: 41, StandardQuota: 500, LogType: LogTypeConsume}.taskCost(NewLogOther())
 	assert.Equal(t, 1000, accounting.CostQuota, "ratio mode is unchanged")
 
 	// Clearing a manual date or the monthly cost ("restore auto", "not

@@ -1,6 +1,7 @@
 package model
 
 import (
+	"cmp"
 	"context"
 	"strings"
 	"time"
@@ -8,6 +9,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
@@ -361,13 +363,16 @@ type RecordConsumeLogParams struct {
 	Other            *LogOther         `json:"other"`
 	// StandardQuota is the same charge computed with the group ratio as 1.
 	StandardQuota int `json:"standard_quota"`
+
+	TaskCost    *TaskCostSnapshot `json:"-"`
+	BillingTier string            `json:"-"`
 }
 
 func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams) {
 	// Request plugin report hooks read what the request settled, whether or
 	// not consume logs are kept.
 	common.SetContextKey(c, constant.ContextKeyConsumeLog, &params)
-	if !common.LogConsumeEnabled && params.CreditConsumed == 0 {
+	if !params.TaskCost.logEnabled() && params.CreditConsumed == 0 {
 		return
 	}
 	logger.LogInfo(c, common.LogText("record consume log: userId=%d, params=%s", userId, common.GetJsonString(params)))
@@ -379,7 +384,15 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 	if other == nil {
 		other = NewLogOther()
 	}
-	accounting := newConsumeCostAccounting(params.ChannelId, params.StandardQuota, other)
+	var ratio float64
+	if params.TaskCost != nil {
+		ratio = params.TaskCost.Ratio
+	} else {
+		settings, _ := common.GetContextKeyType[dto.ChannelOtherSettings](c, constant.ContextKeyChannelOtherSetting)
+		name := cmp.Or(common.GetContextKeyString(c, constant.ContextKeyOriginalModel), params.ModelName)
+		ratio = channelCostConfig(params.ChannelId).purchaseRatio(settings.ModelCostRatios, name, params.BillingTier, nil)
+	}
+	accounting := newConsumeCostAccounting(ratio, max(0, params.StandardQuota), other)
 	content := other.setContent(params.Content)
 	otherStr := other.JSONString()
 	// 判断是否需要记录 IP
@@ -461,9 +474,8 @@ type RecordTaskBillingLogParams struct {
 	Group          string
 	Other          *LogOther
 	NodeName       string // 任务发起节点；为空时回退当前节点
-	// StandardQuota is Quota computed with the group ratio as 1; only consume
-	// logs record it.
-	StandardQuota int
+	StandardQuota  int
+	TaskBilling    *TaskBillingContext
 }
 
 func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
@@ -480,11 +492,15 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 	createdAt := common.GetTimestamp()
 	other := params.Other
 	var accounting consumeCostAccounting
-	if params.LogType == LogTypeConsume {
+	recordCost := params.LogType == LogTypeConsume
+	if bc := params.TaskBilling; params.LogType == LogTypeRefund && bc != nil {
+		recordCost = bc.CostSnapshot != nil && bc.CostSnapshot.logEnabled()
+	}
+	if recordCost {
 		if other == nil {
 			other = NewLogOther()
 		}
-		accounting = newConsumeCostAccounting(params.ChannelId, params.StandardQuota, other)
+		accounting = params.taskCost(other)
 	}
 	log := &Log{
 		CreditConsumed: params.CreditConsumed,
@@ -501,7 +517,7 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 		Group:          params.Group,
 		Other:          other.JSONString(),
 	}
-	if params.LogType == LogTypeConsume {
+	if recordCost {
 		log.StandardQuota = &accounting.StandardQuota
 		log.CostQuota = &accounting.CostQuota
 	}
@@ -509,16 +525,22 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 	if err != nil {
 		common.SysLog(common.LogText("failed to record task billing log: %s", err.Error()))
 	}
-	if params.LogType == LogTypeConsume && common.DataExportEnabled {
+	if recordCost && common.DataExportEnabled {
 		nodeName := params.NodeName
 		if nodeName == "" {
 			nodeName = common.NodeName
 		}
-		LogQuotaData(QuotaDataLogParams{
+		// The dashboard counts consume entries, including top-ups. A cost
+		// reversal does not change the original request count or gross usage.
+		count, quota := 0, 0
+		if params.LogType == LogTypeConsume {
+			count, quota = 1, params.Quota
+		}
+		logQuotaData(QuotaDataLogParams{
 			UserID:        params.UserId,
 			Username:      username,
 			ModelName:     params.ModelName,
-			Quota:         params.Quota,
+			Quota:         quota,
 			CreatedAt:     createdAt,
 			UseGroup:      params.Group,
 			TokenID:       params.TokenId,
@@ -526,7 +548,7 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 			NodeName:      nodeName,
 			StandardQuota: accounting.StandardQuota,
 			CostQuota:     accounting.CostQuota,
-		})
+		}, count)
 	}
 }
 

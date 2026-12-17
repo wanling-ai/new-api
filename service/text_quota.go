@@ -203,14 +203,12 @@ func composeTieredTextQuota(relayInfo *relaycommon.RelayInfo, summary textQuotaS
 		return tieredQuota
 	}
 
-	if tieredResult != nil {
-		if snap := relayInfo.TieredBillingSnapshot; snap != nil {
-			quota, clamp := common.QuotaFromDecimalChecked(decimal.NewFromFloat(tieredResult.ActualQuotaBeforeGroup).
-				Mul(decimal.NewFromFloat(snap.GroupRatio)).
-				Add(summary.ToolCallSurchargeQuota))
-			noteQuotaClamp(relayInfo, clamp)
-			return quota
-		}
+	if tieredResult != nil && relayInfo.TieredBillingSnapshot != nil {
+		quota, clamp := common.QuotaFromDecimalChecked(decimal.NewFromFloat(tieredResult.ActualQuotaBeforeGroup).
+			Mul(decimal.NewFromFloat(summary.GroupRatio)).
+			Add(summary.ToolCallSurchargeQuota))
+		noteQuotaClamp(relayInfo, clamp)
+		return quota
 	}
 
 	// Saturate the final sum, not just the surcharge: tieredQuota can be near
@@ -424,6 +422,10 @@ func settleTextQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, billing
 		tieredTokens := BuildTieredTokenParams(billingUsage, summary.IsClaudeUsageSemantic, tieredUsedVars)
 		tieredOk, tieredQuota, tieredRes := TryTieredSettle(relayInfo, tieredTokens)
 		if tieredOk {
+			if ratio := relayInfo.PriceData.GroupRatioInfo.GroupRatio; summary.GroupRatio != ratio {
+				summary.GroupRatio = ratio
+				summary.ToolCallSurchargeQuota = calculateTextToolCallSurcharge(ctx, relayInfo, &summary)
+			}
 			settlement.tieredApplied = true
 			settlement.tieredResult = tieredRes
 			summary.Quota = composeTieredTextQuota(relayInfo, summary, tieredQuota, tieredRes)
@@ -581,6 +583,7 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	attachQuotaSaturation(ctx, relayInfo, other)
 
 	model.RecordConsumeLog(ctx, relayInfo.UserId, model.RecordConsumeLogParams{
+		BillingTier:      settledTier(relayInfo, tieredResult),
 		ChannelId:        relayInfo.ChannelId,
 		PromptTokens:     summary.PromptTokens,
 		CompletionTokens: summary.CompletionTokens,

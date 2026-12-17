@@ -38,6 +38,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { ModelDiscountEditor } from '@/features/model-pricing/model-discounts'
 import { formatTimestamp } from '@/lib/format'
 import {
   serverTimeZoneLabel,
@@ -49,6 +50,8 @@ import {
   unixToDateInput,
   type ChannelFormValues,
 } from '../../../lib'
+import { parseModels } from '../../../lib/channel-form'
+import { parseChannelOtherSettings } from '../../../lib/channel-utils'
 import type { Channel } from '../../../types'
 
 const CODEX_CHANNEL_TYPE = 57
@@ -69,6 +72,10 @@ export function ChannelCostFields(props: ChannelCostFieldsProps) {
   const { t } = useTranslation()
   const storedMode = props.form.watch('cost_mode')
   const mode = storedMode || defaultChannelCostMode(props.channelType)
+  const settings = parseChannelOtherSettings(props.form.watch('settings'))
+  const discounts =
+    props.form.watch('model_cost_ratios') ?? settings?.model_cost_ratios
+  const models = parseModels(props.form.watch('models') || '')
   const isCodex = props.channelType === CODEX_CHANNEL_TYPE
   const subscription = props.savedChannel
   const autoDates: Record<DateFieldName, string> = {
@@ -179,33 +186,47 @@ export function ChannelCostFields(props: ChannelCostFieldsProps) {
       />
 
       {mode === 'ratio' ? (
-        <FormField
-          control={props.form.control}
-          name='cost_ratio'
-          render={({ field }) => (
-            <FormItem>
-              <FormLabel>{t('Channel cost ratio')}</FormLabel>
-              <FormControl>
-                <Input
-                  type='number'
-                  inputMode='decimal'
-                  min={0}
-                  max={10}
-                  step='0.01'
-                  placeholder='1'
-                  {...field}
-                  onChange={(e) => field.onChange(Number(e.target.value))}
-                />
-              </FormControl>
-              <FormDescription>
-                {t(
-                  'What this channel costs relative to the list price. Channel cost = list price x this ratio. Changes apply to new requests only.'
-                )}
-              </FormDescription>
-              <FormMessage />
-            </FormItem>
-          )}
-        />
+        <>
+          <FormField
+            control={props.form.control}
+            name='cost_ratio'
+            render={({ field }) => (
+              <FormItem>
+                <FormLabel>{t('Channel cost ratio')}</FormLabel>
+                <FormControl>
+                  <Input
+                    type='number'
+                    inputMode='decimal'
+                    min={0}
+                    max={10}
+                    step='0.01'
+                    placeholder='1'
+                    {...field}
+                    onChange={(e) => field.onChange(Number(e.target.value))}
+                  />
+                </FormControl>
+                <FormDescription>
+                  {t(
+                    'What this channel costs relative to the list price. Channel cost = list price x this ratio. Changes apply to new requests only.'
+                  )}
+                </FormDescription>
+                <FormMessage />
+              </FormItem>
+            )}
+          />
+          <ModelDiscountEditor
+            title={t('Model purchase discounts')}
+            scope={props.savedChannel?.name ?? t('Channel cost ratio')}
+            models={models}
+            rules={discounts ?? {}}
+            onChange={(rules) => {
+              props.form.setValue('model_cost_ratios', rules, {
+                shouldDirty: true,
+                shouldValidate: true,
+              })
+            }}
+          />
+        </>
       ) : (
         <>
           <FormField

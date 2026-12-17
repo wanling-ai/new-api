@@ -62,9 +62,18 @@ export function getTaskMatrixDisplayTiers(
  */
 export function getTaskPricingDisplayTiers(
   expression: string | null | undefined,
-  schema: BillingUsageSchema | null | undefined
+  schema: BillingUsageSchema | null | undefined,
+  expandConditions = false
 ): ParsedTaskTier[] {
-  const tiers = readTaskPricingTiers(expression, schema)
+  // One fallback can cover several different discounts. Retain the actual tier label.
+  const expanded =
+    expandConditions && expression && schema
+      ? readConditionalTaskPricing(
+          splitBillingExprAndRequestRules(expression).billingExpr,
+          schema
+        )
+      : null
+  const tiers = expanded ?? readTaskPricingTiers(expression, schema)
   const pricedFields = new Set(
     tiers.flatMap((tier) =>
       Object.keys(tier.unitPrices).filter((field) => tier.unitPrices[field] > 0)

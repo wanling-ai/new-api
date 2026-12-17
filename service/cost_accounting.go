@@ -21,11 +21,13 @@ import (
 func StandardPricingRelayInfo(info *relaycommon.RelayInfo) *relaycommon.RelayInfo {
 	standard := *info
 	standard.PriceData.GroupRatioInfo.GroupRatio = 1
+	standard.PriceData.GroupRatioInfo.ModelDiscount = nil
 	standard.QuotaClamp = nil
 	standard.FinalPreConsumedQuota = 0
 	if snap := info.TieredBillingSnapshot; snap != nil {
 		snapCopy := *snap
 		snapCopy.GroupRatio = 1
+		snapCopy.ModelDiscount = nil
 		snapCopy.EstimatedQuotaAfterGroup = billingexpr.QuotaRound(snap.EstimatedQuotaBeforeGroup)
 		standard.TieredBillingSnapshot = &snapCopy
 	}

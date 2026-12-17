@@ -24,15 +24,18 @@ import { requireServerSuccess } from '@/lib/server-error-message'
 
 import { getPricing } from '../api'
 
-export function usePricingData(enabled = true) {
-  const { status } = useStatus()
-
-  const { data, isLoading, error, refetch } = useQuery({
+export function usePricingQuery(enabled = true) {
+  return useQuery({
     queryKey: ['pricing'],
     queryFn: async () => requireServerSuccess(await getPricing()),
     staleTime: 5 * 60 * 1000,
     enabled,
   })
+}
+
+export function usePricingData(enabled = true) {
+  const { status } = useStatus()
+  const { data, isLoading, error, refetch } = usePricingQuery(enabled)
 
   // Ensure rates never reach zero to prevent division errors
   const priceRate = useMemo(
@@ -53,13 +56,19 @@ export function usePricingData(enabled = true) {
       const vendor = model.vendor_id
         ? vendorMap.get(model.vendor_id)
         : undefined
+      const ratios = model.model_discounts
+        ? { ...data.group_ratio }
+        : data.group_ratio
+      for (const [group, rule] of Object.entries(model.model_discounts ?? {})) {
+        if (rule.ratio !== undefined) ratios[group] = rule.ratio
+      }
       return {
         ...model,
         key: model.model_name,
         vendor_name: vendor?.name,
         vendor_icon: vendor?.icon,
         vendor_description: vendor?.description,
-        group_ratio: data.group_ratio,
+        group_ratio: ratios,
       }
     })
   }, [data])

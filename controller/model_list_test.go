@@ -206,6 +206,7 @@ func TestModelSquareGroupVisibility(t *testing.T) {
 				t.Skip("set " + dialect.env + " to run this database")
 			}
 			db := modelManagementDB(t, dialect.kind, os.Getenv(dialect.env))
+			require.NoError(t, db.AutoMigrate(&model.SystemTask{}, &model.QuotaData{}))
 			require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Public"}`))
 			require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"internal":2}`))
 			require.NoError(t, db.Create(&[]model.Ability{
@@ -218,7 +219,78 @@ func TestModelSquareGroupVisibility(t *testing.T) {
 			model.InvalidatePricingCache()
 			t.Cleanup(model.InvalidatePricingCache)
 
+			previous := ratio_setting.GroupModelRatiosJSON()
+			previousGroups := ratio_setting.GroupGroupRatio2JSONString()
+			t.Cleanup(func() {
+				require.NoError(t, ratio_setting.UpdateGroupModelRatios(previous))
+				require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(previousGroups))
+			})
+			save := func(rate, discounts string) bool {
+				var response struct{ Success bool }
+				modelManagementRequest(t, UpdateOption, http.MethodPut, "/api/option/", OptionUpdateRequest{
+					Key: "GroupGroupRatio", Value: rate, GroupModelRatios: &discounts,
+				}, &response)
+				return response.Success
+			}
+			const customerPrice = `{"internal":{"default":{"shared":{"ratio":0.8}}}}`
+			require.True(t, save(`{"internal":{"default":0.7}}`, customerPrice))
+			for _, invalid := range []string{`{"internal":{"default":-0.5}}`, `{"internal":{"default":null}}`} {
+				require.False(t, save(invalid, customerPrice))
+				require.Error(t, model.UpdateOption("GroupGroupRatio", invalid))
+			}
+			require.False(t, save(`{"internal":{"default":0.9}}`, `{"internal":{"default":{"shared":{"ratio":-1}}}}`))
+			// Fail the second write regardless of map order. The first write must roll back too.
+			writes := 0
+			require.NoError(t, db.Callback().Update().Before("gorm:update").Register("fail_group_pricing", func(tx *gorm.DB) {
+				if _, ok := tx.Statement.Dest.(*model.Option); ok {
+					writes++
+					if writes == 2 {
+						tx.AddError(fmt.Errorf("simulated second option write failure"))
+					}
+				}
+			}))
+			require.False(t, save(`{"internal":{"default":0.9}}`, "{}"))
+			require.NoError(t, db.Callback().Update().Remove("fail_group_pricing"))
+			require.Equal(t, 2, writes)
+			rate, ok := ratio_setting.GetGroupGroupRatio("internal", "default")
+			require.True(t, ok)
+			assert.Equal(t, .7, rate)
+			var parent model.Option
+			require.NoError(t, db.First(&parent, model.Option{Key: "GroupGroupRatio"}).Error)
+			assert.JSONEq(t, `{"internal":{"default":0.7}}`, parent.Value)
+			models := modelSquareData[model.ModelPricingSnapshot](t, GetModelPricingConfig, "/api/option/model_pricing?group=default", "")
+			require.Len(t, models.Entries, 1)
+			assert.Equal(t, "shared", models.Entries[0].ModelName)
+			require.Error(t, model.UpdateOption("GroupModelRatios", `{"internal":{"default":{"shared":{"ratio":-1}}}}`))
+			var stored model.Option
+			require.NoError(t, db.First(&stored, model.Option{Key: "GroupModelRatios"}).Error)
+			assert.JSONEq(t, customerPrice, stored.Value)
+			var syncs int64
+			require.NoError(t, db.Model(&model.SystemTask{}).Where("type = ?", model.SyncTaskType(model.SyncTopicOptions)).Count(&syncs).Error)
+			assert.Equal(t, int64(1), syncs, "only the committed pair should trigger a reload")
+			require.NoError(t, ratio_setting.UpdateGroupModelRatios("{}"))
+			require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString("{}"))
+			require.NoError(t, model.LoadOptionsFromDatabase())
+			prices := pricingByModelName(modelSquareData[[]model.Pricing](t, GetPricing, "/api/pricing", "internal"))
+			assert.Equal(t, .8, prices["shared"].ModelDiscounts["default"].Ratio)
+			assert.Empty(t, prices["private-only"].ModelDiscounts)
+			// Single-key JSON/API saves must not leave hidden discounts behind.
+			assert.Error(t, model.UpdateOption("GroupGroupRatio", "{}"))
+			assert.False(t, save("{}", customerPrice))
+			require.NoError(t, model.LoadOptionsFromDatabase())
+			_, overrides, ok := ratio_setting.GetGroupPricing("internal", "default")
+			assert.True(t, ok)
+			assert.Equal(t, .8, overrides["shared"].Ratio)
+			require.True(t, save("{}", "{}"))
+			assert.Error(t, model.UpdateOption("GroupModelRatios", customerPrice))
+			require.NoError(t, model.UpdateOption("GroupGroupRatio", `{"internal":{"default":0.9}}`))
+			require.NoError(t, model.LoadOptionsFromDatabase())
+			reset := pricingByModelName(modelSquareData[[]model.Pricing](t, GetPricing, "/api/pricing", "internal"))
+			assert.Empty(t, reset["shared"].ModelDiscounts)
+			require.NoError(t, model.UpdateOption("GroupGroupRatio", "{}"))
+
 			guest := pricingByModelName(modelSquareData[[]model.Pricing](t, GetPricing, "/api/pricing", ""))
+			assert.Empty(t, guest["shared"].ModelDiscounts)
 			assert.Equal(t, []string{"default"}, guest["shared"].EnableGroup)
 			assert.Equal(t, []string{"all"}, guest["wildcard"].EnableGroup)
 			assert.NotContains(t, guest, "private-only")
@@ -709,4 +781,24 @@ func TestSetupLoginDoesNotTouchPasswordWhenPasswordFieldOmitted(t *testing.T) {
 	var stored model.User
 	require.NoError(t, db.First(&stored, user.Id).Error)
 	assert.Equal(t, hashedPassword, stored.Password)
+}
+
+func TestGroupPricingIncludesDisabledModelsOnlyForAdministration(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Option{}))
+	const name = "doubao-seedance-2-0"
+	require.NoError(t, db.Create(&[]model.Ability{{Group: "video", Model: name, ChannelId: 6, Enabled: false}, {Group: "other", Model: "unrelated", ChannelId: 7, Enabled: true}}).Error)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/option/model_pricing?group=video", nil)
+	GetModelPricingConfig(c)
+	var resp struct {
+		Success bool
+		Data    model.ModelPricingSnapshot
+	}
+	require.NoError(t, common.Unmarshal(w.Body.Bytes(), &resp))
+	require.True(t, resp.Success, w.Body.String())
+	require.Len(t, resp.Data.Entries, 1)
+	assert.Equal(t, name, resp.Data.Entries[0].ModelName)
+	assert.Empty(t, model.GetGroupEnabledModels("video"))
 }

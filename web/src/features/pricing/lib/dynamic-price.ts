@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { formatBillingCurrencyFromUSD } from '@/lib/currency'
 
-import { TOKEN_UNIT_DIVISORS } from '../constants'
+import { FILTER_ALL, TOKEN_UNIT_DIVISORS } from '../constants'
 import type {
   BillingUsageSchema,
   BillingUsageUnit,
@@ -43,11 +43,7 @@ import {
 } from './cache-pricing'
 import { getDisplayGroupRatio } from './model-helpers'
 import { withPluginPricing } from './plugin-pricing'
-import {
-  evaluateTaskVisualConfig,
-  getTaskNumberFields,
-  tryParseTaskVisualConfig,
-} from './task-expr'
+import { evaluateTaskUsageExamples, getTaskNumberFields } from './task-expr'
 import { getTaskPricingDisplayTiers } from './task-matrix-display'
 
 export type DynamicPriceOptions = {
@@ -59,6 +55,8 @@ export type DynamicPriceOptions = {
   priceRate?: number
   usdExchangeRate?: number
   groupRatioMultiplier?: number
+  selectedGroup?: string
+  ratioForTier?: (tier: DynamicPricingTier) => number
   usageSchema?: BillingUsageSchema
   now?: Date
 }
@@ -254,11 +252,12 @@ export function formatTaskUsageUnitPrice(
 }
 
 export function getDynamicPricingTiers(
-  model: PricingModel
+  model: PricingModel,
+  forCustomer = false
 ): DynamicPricingTier[] {
   if (model.billing_plugin_variants?.length) {
     return model.billing_plugin_variants.flatMap((variant) =>
-      getDynamicPricingTiers(withPluginPricing(model, variant))
+      getDynamicPricingTiers(withPluginPricing(model, variant), forCustomer)
     )
   }
   if (!isDynamicPricingModel(model)) return []
@@ -266,7 +265,14 @@ export function getDynamicPricingTiers(
     model.billing_expr || ''
   )
   if (isTaskUsagePricingModel(model)) {
-    return getTaskPricingDisplayTiers(billingExpr, model.billing_usage_schema)
+    return getTaskPricingDisplayTiers(
+      billingExpr,
+      model.billing_usage_schema,
+      forCustomer &&
+        Object.values(model.model_discounts ?? {}).some(
+          (rule) => !!rule.dimension
+        )
+    )
   }
   return parseTiersFromExpr(billingExpr)
 }
@@ -291,6 +297,21 @@ export function getDynamicPriceEntries(
   options: DynamicPriceOptions
 ): DynamicPriceEntry[] {
   if (!tier) return []
+  const ratio = options.ratioForTier?.(tier)
+  if (ratio === undefined) return priceEntries(tier, options)
+  const entries = priceEntries(tier, {
+    ...options,
+    groupRatioMultiplier: ratio,
+  })
+  // Provider ranges compare numeric values, not formatted prices.
+  for (const entry of entries) entry.value *= ratio
+  return entries
+}
+
+function priceEntries(
+  tier: DynamicPricingTier,
+  options: DynamicPriceOptions
+): DynamicPriceEntry[] {
   if (
     !isTaskPricingTier(tier) &&
     tier.billingUnit === 'request' &&
@@ -386,10 +407,27 @@ export function getDynamicPriceEntries(
   })
 }
 
+// Uniform discounts use the existing group multiplier. Only conditional
+// prices have to be discounted before comparing tiers and providers.
+export function getTierRatio(model: PricingModel, group?: string) {
+  if (group === undefined || !model.model_discounts) return
+  const conditional =
+    group && group !== FILTER_ALL && model.enable_groups?.includes(group)
+      ? model.model_discounts[group]?.values
+      : Object.values(model.model_discounts).some((rule) => rule.values)
+  if (!conditional) return
+  return (tier: Parameters<typeof getDisplayGroupRatio>[2]) =>
+    getDisplayGroupRatio(model, group, tier)
+}
+
 export function getDynamicPricingSummary(
   model: PricingModel,
   options: DynamicPriceOptions
 ): DynamicPricingSummary | null {
+  const ratioForTier = getTierRatio(model, options.selectedGroup)
+  if (ratioForTier) {
+    options = { ...options, ratioForTier, groupRatioMultiplier: 1 }
+  }
   const variants = model.billing_plugin_variants
   if (variants?.length) {
     const summaries = variants.flatMap((variant) => {
@@ -405,14 +443,15 @@ export function getDynamicPricingSummary(
       typeof model.model_price === 'number' &&
       variants.some((variant) => variant.billing_mode === 'ratio')
     ) {
+      const price = model.model_price * (ratioForTier?.(null) ?? 1)
       perCallEntries.push({
         key: 'modelPrice',
         field: 'modelPrice',
         label: 'Price per request',
         shortLabel: 'Per-call',
         labelKind: 'i18n',
-        value: model.model_price,
-        formatted: formatTaskUsageUnitPrice(model.model_price, options),
+        value: price,
+        formatted: formatTaskUsageUnitPrice(price, options),
         unit: 'request',
       })
     }
@@ -498,7 +537,7 @@ export function getDynamicPricingSummary(
   }
   if (!isDynamicPricingModel(model)) return null
 
-  const tiers = getDynamicPricingTiers(model)
+  const tiers = getDynamicPricingTiers(model, !!ratioForTier)
   const isTaskUsage = isTaskUsagePricingModel(model)
   const baseExpression = splitBillingExprAndRequestRules(
     model.billing_expr || ''
@@ -545,7 +584,8 @@ export function getDynamicPricingSummary(
       let max = Number.NEGATIVE_INFINITY
       for (const taskTier of tiers) {
         if (!isTaskPricingTier(taskTier)) continue
-        const value = Number(taskTier.unitPrices[field])
+        const value =
+          Number(taskTier.unitPrices[field]) * (ratioForTier?.(taskTier) ?? 1)
         if (!Number.isFinite(value) || value < 0) continue
         min = Math.min(min, value)
         max = Math.max(max, value)
@@ -604,6 +644,19 @@ export function getDynamicPricingSummary(
   }
 }
 
+export function getTaskExamplePrices(
+  model: PricingModel,
+  ratioForTier?: ReturnType<typeof getTierRatio>,
+  examples = model.billing_usage_examples
+) {
+  return evaluateTaskUsageExamples(
+    model.billing_expr,
+    model.billing_usage_schema,
+    examples,
+    ratioForTier
+  )
+}
+
 export function getCardExamplePrice(
   model: PricingModel,
   options: DynamicPriceOptions
@@ -617,22 +670,18 @@ export function getCardExamplePrice(
       : null
   }
   if (!isTaskUsagePricingModel(model)) return null
-  const schema = model.billing_usage_schema
-  const firstExample = model.billing_usage_examples?.[0]
-  if (!schema || !firstExample) return null
-
-  const { billingExpr } = splitBillingExprAndRequestRules(
-    model.billing_expr || ''
+  const ratioForTier = getTierRatio(model, options.selectedGroup)
+  const [example] = getTaskExamplePrices(
+    model,
+    ratioForTier,
+    model.billing_usage_examples?.slice(0, 1)
   )
-  const config = tryParseTaskVisualConfig(billingExpr, schema)
-  if (!config) return null
-
-  const result = evaluateTaskVisualConfig(config, firstExample.facts, schema)
-  if (!result) return null
-
+  if (!example) return null
   return {
-    label: firstExample.label,
-    total: result.total,
-    formatted: formatTaskUsageUnitPrice(result.total, options),
+    ...example,
+    formatted: formatTaskUsageUnitPrice(
+      example.total,
+      ratioForTier ? { ...options, groupRatioMultiplier: 1 } : options
+    ),
   }
 }

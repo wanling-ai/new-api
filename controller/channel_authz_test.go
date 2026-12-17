@@ -38,6 +38,15 @@ func TestChannelHasSensitiveChanges(t *testing.T) {
 		}))
 	})
 
+	t.Run("a cost override cannot grant permission to edit channel settings", func(t *testing.T) {
+		patch := PatchChannel{Channel: *origin}
+		fields := map[string]any{"model_cost_ratios": map[string]any{}}
+		assert.False(t, channelHasSensitiveChanges(&patch, origin, fields))
+		patch.OtherSettings = `{"allow_speed":true}`
+		fields["settings"] = patch.OtherSettings
+		assert.True(t, channelHasSensitiveChanges(&patch, origin, fields))
+	})
+
 	t.Run("key change", func(t *testing.T) {
 		updated := PatchChannel{Channel: *origin}
 		updated.Key = "new-key"

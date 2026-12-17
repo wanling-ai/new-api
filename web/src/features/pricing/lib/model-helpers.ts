@@ -59,19 +59,36 @@ export function getConfiguredGroupRatio(
  */
 export function getDisplayGroupRatio(
   model: PricingModel,
-  selectedGroup?: string
+  selectedGroup?: string,
+  tier?: {
+    label: string
+    conditions?: readonly { field?: string; value: unknown }[]
+  } | null
 ): number {
   const modelEnableGroups = Array.isArray(model.enable_groups)
     ? model.enable_groups
     : []
   const groupRatio = model.group_ratio || {}
+  function tierRatio(group: string) {
+    const rule = model.model_discounts?.[group]
+    if (!rule?.values || !tier) return undefined
+    const key = rule.dimension
+      ? tier.conditions?.find((c) => c.field === rule.dimension)?.value
+      : tier.label
+    return typeof key === 'string' && Object.hasOwn(rule.values, key)
+      ? rule.values[key]
+      : undefined
+  }
 
   if (
     selectedGroup &&
     selectedGroup !== FILTER_ALL &&
     modelEnableGroups.includes(selectedGroup)
   ) {
-    return getConfiguredGroupRatio(groupRatio, selectedGroup)
+    return (
+      tierRatio(selectedGroup) ??
+      getConfiguredGroupRatio(groupRatio, selectedGroup)
+    )
   }
 
   if (modelEnableGroups.length === 0) {
@@ -81,7 +98,7 @@ export function getDisplayGroupRatio(
   let minRatio = Number.POSITIVE_INFINITY
 
   for (const group of modelEnableGroups) {
-    const ratio = groupRatio[group]
+    const ratio = tierRatio(group) ?? groupRatio[group]
     if (
       typeof ratio === 'number' &&
       Number.isFinite(ratio) &&

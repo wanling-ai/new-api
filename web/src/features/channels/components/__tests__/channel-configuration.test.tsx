@@ -1451,6 +1451,65 @@ test('editing opens the shared configuration and omits an unchanged key on updat
   expect(put.mock.calls[0]?.[1]).not.toHaveProperty('key')
 })
 
+test.each([true, false])(
+  'saves the purchase discount and preserves channel settings (sensitive access %s)',
+  async (sensitive) => {
+    if (!sensitive) {
+      useAuthStore.setState({
+        auth: {
+          ...originalAuth,
+          user: {
+            id: 10,
+            username: 'operator',
+            role: ROLE.ADMIN,
+            permissions: {
+              admin_permissions: { channel: { read: true, write: true } },
+            },
+          },
+        },
+      })
+    }
+    editingChannel = {
+      ...editingChannel,
+      cost_ratio: 0.4,
+      settings:
+        '{"keep_me":true,"model_cost_ratios":{"custom-model":{"ratio":0.5}}}',
+    }
+    const put = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true } })
+    const user = userEvent.setup()
+    render(<ConfigurationHarness currentRow={editingChannel} />)
+    await screen.findByDisplayValue('Existing channel')
+    await user.click(screen.getByRole('tab', { name: /Billing & Cost/ }))
+    await user.click(
+      screen.getByRole('button', { name: /Model purchase discounts/ })
+    )
+    fireEvent.change(screen.getByLabelText('Model default'), {
+      target: { value: '52' },
+    })
+    await user.click(screen.getByRole('button', { name: 'Apply' }))
+    await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+    await waitFor(() => expect(put).toHaveBeenCalled())
+    const payload = put.mock.calls[0][1] as {
+      settings?: string
+      cost_ratio: number
+    }
+    const model_cost_ratios = { 'custom-model': { ratio: 0.52 } }
+    expect(payload.cost_ratio).toBe(0.4)
+    if (sensitive) {
+      expect(JSON.parse(payload.settings ?? '{}')).toMatchObject({
+        keep_me: true,
+        model_cost_ratios,
+      })
+    } else {
+      expect(payload).toMatchObject({ model_cost_ratios })
+      expect(payload).not.toHaveProperty('settings')
+      expect(payload).not.toHaveProperty('key')
+    }
+  }
+)
+
 test('editing legacy channels retains the full provider list and saves the original type', async () => {
   editingChannel = { ...editingChannel, type: 55 }
   pluginOptions = [

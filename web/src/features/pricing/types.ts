@@ -27,6 +27,12 @@ export type PricingVendor = {
   description?: string
 }
 
+export type ModelDiscount = {
+  ratio?: number
+  dimension?: string
+  values?: Record<string, number>
+}
+
 export type BillingUsageUnit = 'second' | 'count' | 'token' | 'credit'
 
 export type BillingUsageFieldSchema = {
@@ -81,6 +87,7 @@ export type PricingModel = {
   supported_endpoint_types?: string[]
   key?: string
   group_ratio?: Record<string, number>
+  model_discounts?: Record<string, ModelDiscount>
   /** Billing mode (e.g. "tiered_expr") used to flag dynamic pricing */
   billing_mode?: string
   /** Raw expression describing dynamic / tiered billing */

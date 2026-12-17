@@ -1224,8 +1224,9 @@ func DeleteChannelBatch(c *gin.Context) {
 
 type PatchChannel struct {
 	model.Channel
-	MultiKeyMode *string `json:"multi_key_mode"`
-	KeyMode      *string `json:"key_mode"` // 多key模式下密钥覆盖或者追加
+	ModelCostRatios dto.ModelDiscounts `json:"model_cost_ratios"`
+	MultiKeyMode    *string            `json:"multi_key_mode"`
+	KeyMode         *string            `json:"key_mode"` // 多key模式下密钥覆盖或者追加
 }
 
 type ChannelStatusRequest struct {
@@ -1258,6 +1259,14 @@ func UpdateChannel(c *gin.Context) {
 		return
 	}
 	clearChannelReadOnlyFields(&channel, requestData)
+	if _, ok := requestData["model_cost_ratios"]; ok {
+		if channel.ModelCostRatios == nil || channel.ModelCostRatios.Validate() != nil {
+			common.ApiErrorT(c, "Invalid model discount")
+			return
+		}
+		// Forward only the validated cost fields, never an arbitrary settings patch.
+		requestData["model_cost_ratios"] = channel.ModelCostRatios
+	}
 
 	if channel.Type == constant.ChannelTypeTaskPlugin &&
 		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {

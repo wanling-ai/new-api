@@ -859,3 +859,69 @@ describe('shared plugin price summaries', () => {
     })
   })
 })
+
+test('discounts each task tier before comparing prices, including the implicit fallback', () => {
+  const model = pricingModel({
+    billing_mode: 'tiered_expr',
+    billing_expr:
+      'u("resolution") == "720p" ? tier("a", u("tokens") * 46 / 1000000) : tier("b", u("tokens") * 51 / 1000000)',
+    billing_usage_schema: {
+      tokens: { type: 'number', unit: 'token' },
+      resolution: { enum: ['720p', '1080p'] },
+    },
+    group_ratio: { default: 0.7 },
+    model_discounts: {
+      default: {
+        ratio: 0.7,
+        dimension: 'resolution',
+        values: { '720p': 0.6, '1080p': 0.5 },
+      },
+    },
+  })
+  const options = {
+    tokenUnit: 'M' as const,
+    groupRatioMultiplier: 0.7,
+    selectedGroup: 'default',
+  }
+  const displayed = getDynamicPricingSummary(model, options)?.entries[0]
+  expect(displayed?.minValue).toBeCloseTo(25.5)
+  expect(displayed?.maxValue).toBeCloseTo(27.6)
+  const standard = getDynamicPricingSummary(model, { tokenUnit: 'M' })
+    ?.entries[0]
+  expect(standard?.minValue).toBe(46)
+  expect(standard?.maxValue).toBe(51)
+})
+
+test('a fallback spanning resolutions quotes each applicable price and a removed dimension inherits', () => {
+  const model = pricingModel({
+    billing_mode: 'tiered_expr',
+    billing_expr:
+      'u("resolution") == "720p" && u("video_input") == "none" ? tier("a", u("tokens") * 46 / 1000000) : tier("b", u("tokens") * 51 / 1000000)',
+    billing_usage_schema: {
+      tokens: { type: 'number', unit: 'token' },
+      resolution: { enum: ['720p', '1080p'] },
+      video_input: { enum: ['none', 'video'] },
+    },
+    billing_usage_examples: [
+      {
+        label: 'HD',
+        facts: { resolution: '1080p', video_input: 'video', tokens: 1000000 },
+      },
+    ],
+    group_ratio: { default: 1 },
+    model_discounts: {
+      default: {
+        ratio: 1,
+        dimension: 'resolution',
+        values: { '720p': 0.6, '1080p': 0.5 },
+      },
+    },
+  })
+  const options = { tokenUnit: 'M' as const, selectedGroup: 'default' }
+  const range = getDynamicPricingSummary(model, options)?.entries[0]
+  expect(range?.minValue).toBeCloseTo(25.5)
+  expect(range?.maxValue).toBeCloseTo(30.6)
+  expect(getCardExamplePrice(model, options)?.formatted).toContain('25.5')
+  model.billing_expr = 'tier("flat", u("tokens") * 51 / 1000000)'
+  expect(getCardExamplePrice(model, options)?.formatted).toContain('51')
+})

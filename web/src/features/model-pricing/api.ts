@@ -127,9 +127,11 @@ export function useCanEditModelPricing() {
 }
 
 export async function getModelPricing(
-  names: string[] = []
+  names: string[] = [],
+  group?: string
 ): Promise<ModelPricingConfig> {
   const params = new URLSearchParams()
+  if (group) params.set('group', group)
   for (const name of names) params.append('model', name)
   const res = await api.get('/api/option/model_pricing', { params })
   if (!res.data.success) {
@@ -138,11 +140,17 @@ export async function getModelPricing(
   return res.data.data
 }
 
-export function useModelPricing(names: string[] = [], enabled = true) {
+export function useModelPricing(
+  names: string[] = [],
+  enabled = true,
+  group?: string
+) {
   const canEdit = useCanEditModelPricing()
   return useQuery({
-    queryKey: ['model-pricing-config', ...names],
-    queryFn: () => getModelPricing(names),
+    queryKey: group
+      ? ['model-pricing-config', { group }]
+      : ['model-pricing-config', ...names],
+    queryFn: () => getModelPricing(names, group),
     enabled: enabled && canEdit,
     refetchOnWindowFocus: false,
   })

@@ -10,7 +10,20 @@ import (
 )
 
 func GetModelPricingConfig(c *gin.Context) {
-	snapshot, err := model.GetModelPricingSnapshot(c.QueryArray("model"))
+	names := c.QueryArray("model")
+	if group := c.Query("group"); group != "" {
+		// Pricing can be prepared before enabling a channel. Routing still uses enabled abilities only.
+		if err := model.DB.Model(&model.Ability{}).Where(&model.Ability{Group: group}).Distinct("model").Pluck("model", &names).Error; err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		if len(names) == 0 {
+			// Empty names normally asks for every price.
+			common.ApiSuccess(c, model.ModelPricingSnapshot{Entries: []model.ModelPricingEntry{}})
+			return
+		}
+	}
+	snapshot, err := model.GetModelPricingSnapshot(names)
 	if err != nil {
 		common.ApiError(c, err)
 		return

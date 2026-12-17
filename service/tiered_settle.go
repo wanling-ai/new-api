@@ -184,7 +184,10 @@ func refreshTieredBillingGroup(relayInfo *relaycommon.RelayInfo) (*billingexpr.B
 		return nil, nil
 	}
 
-	groupRatio := relayInfo.PriceData.GroupRatioInfo.GroupRatio
+	group := &relayInfo.PriceData.GroupRatioInfo
+	snap.ModelDiscount = group.ModelDiscount
+	group.ApplyModelDiscount(snap.EstimatedTier, snap.UsageFacts)
+	groupRatio := group.GroupRatio
 	if snap.GroupRatio == groupRatio {
 		return snap, nil
 	}
@@ -270,12 +273,25 @@ func TryTieredSettle(relayInfo *relaycommon.RelayInfo, params billingexpr.TokenP
 	// consume log records it under admin_info, regardless of which caller
 	// (text, audio, WSS) consumes the returned quota. First non-nil wins.
 	noteQuotaClamp(relayInfo, tr.Clamp)
+	if tr.AppliedGroupRatio != snap.GroupRatio {
+		relayInfo.PriceData.GroupRatioInfo.SetSpecialRatio(tr.AppliedGroupRatio)
+	}
 
 	return true, tr.ActualQuotaAfterGroup, &tr
 }
 
 // A failed evaluation retains the reservation and its estimated billing unit.
 // Successful evaluations always use the actual branch, including zero prices.
+func settledTier(info *relaycommon.RelayInfo, result *billingexpr.TieredResult) string {
+	if result != nil {
+		return result.MatchedTier
+	}
+	if info.TieredBillingSnapshot != nil {
+		return info.TieredBillingSnapshot.EstimatedTier
+	}
+	return ""
+}
+
 func isFixedPriceSettlement(info *relaycommon.RelayInfo, result *billingexpr.TieredResult) bool {
 	if result != nil {
 		return result.BillingUnit == billingexpr.BillingUnitRequest

@@ -841,3 +841,52 @@ func TestModelPriceHelperPerCallStandardQuota(t *testing.T) {
 		})
 	}
 }
+
+func TestCustomerModelDiscountUsesActualGroupAndPublicModel(t *testing.T) {
+	original := ratio_setting.GroupGroupRatio2JSONString()
+	previous := ratio_setting.GroupModelRatiosJSON()
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(original))
+		require.NoError(t, ratio_setting.UpdateGroupModelRatios(previous))
+	})
+	require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(`{"C":{"ds":0.7,"glm":0.75},"A":{"video":0.7},"B":{"video":1}}`))
+	require.NoError(t, ratio_setting.UpdateGroupModelRatios(`{"A":{"video":{"seedance":{"dimension":"resolution","values":{"720p":0.6,"1080p":0.5}}}},"B":{"video":{"seedance":{"ratio":0.8}}}}`))
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	for _, tc := range []struct {
+		user, group, model, res string
+		want                    float64
+	}{
+		{"C", "ds", "deepseek", "", .7}, {"C", "glm", "glm", "", .75},
+		{"A", "video", "seedance", "720p", .6}, {"A", "video", "seedance", "1080p", .5},
+		{"A", "video", "seedance", "4k", .7}, {"A", "video", "flash", "720p", .7},
+		{"B", "video", "seedance", "720p", .8}, {"B", "video", "seedance", "1080p", .8}, {"B", "video", "flash", "1080p", 1},
+	} {
+		c.Set("auto_group", tc.group)
+		info := &relaycommon.RelayInfo{UserGroup: tc.user, UsingGroup: "auto", OriginModelName: tc.model}
+		ratio := HandleGroupRatio(c, info)
+		ratio.ApplyModelDiscount("", map[string]any{"resolution": tc.res})
+		assert.Equal(t, tc.want, ratio.GroupRatio, tc)
+		assert.Equal(t, tc.want, ratio.GroupSpecialRatio, tc)
+	}
+	for _, raw := range []string{`{"A":{"video":{"seedance":{"ratio":-1}}}}`, `{"A":{"video":{"seedance":{"values":{"x":null}}}}}`, `{"A":{"video":{"seedance":{"ratio":1.01}}}}`, `null`} {
+		require.Error(t, ratio_setting.UpdateGroupModelRatios(raw))
+	}
+	_, rules, _ := ratio_setting.GetGroupPricing("B", "video")
+	assert.Equal(t, .8, rules["seedance"].Ratio)
+}
+
+func TestDiscountedTokenTierCrossingPreservesListPrice(t *testing.T) {
+	const expr = `len <= 100 ? tier("short", p * 2) : tier("long", p * 4)`
+	d := &dto.ModelDiscount{Ratio: .8, Values: map[string]float64{"long": .5}}
+	info := &relaycommon.RelayInfo{TieredBillingSnapshot: &billingexpr.BillingSnapshot{BillingMode: "tiered_expr", ExprString: expr, ExprHash: billingexpr.ExprHashString(expr), GroupRatio: .8, ModelDiscount: d, QuotaPerUnit: 1_000_000, EstimatedTier: "short"}}
+	info.PriceData.GroupRatioInfo.ModelDiscount = d
+	params := billingexpr.TokenParams{P: 200, Len: 200}
+	_, charge, result := service.TryTieredSettle(info, params)
+	require.NotNil(t, result)
+	assert.True(t, result.CrossedTier)
+	assert.Equal(t, 400, charge)
+	assert.Equal(t, .5, info.PriceData.GroupRatioInfo.GroupRatio)
+	_, standard, _ := service.TryTieredSettle(service.StandardPricingRelayInfo(info), params)
+	assert.Equal(t, 800, standard)
+	assert.Equal(t, .5, info.PriceData.GroupRatioInfo.GroupRatio)
+}

@@ -105,7 +105,8 @@ func ensureLogRequestId(log *Log) {
 	}
 }
 
-func createLog(log *Log) error {
+// Insert writes through the configured log dialect, including ClickHouse nullable cost columns.
+func (log *Log) Insert() error {
 	ensureLogRequestId(log)
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		// The native driver requires typed Int32 pointers for nullable fields.
@@ -192,7 +193,7 @@ func RecordLog(userId int, logType int, content *common.Message) {
 		Content:   other.setContent([]*common.Message{content}),
 		Other:     other.JSONString(),
 	}
-	err := createLog(log)
+	err := log.Insert()
 	if err != nil {
 		common.SysLog(common.LogText("failed to record log: %s", err.Error()))
 	}
@@ -235,7 +236,7 @@ func RecordLogWithAdminInfo(userId int, logType int, content string, adminInfo *
 		}
 		log.Other = string(data)
 	}
-	if err := createLog(log); err != nil {
+	if err := log.Insert(); err != nil {
 		common.SysLog(common.LogText("failed to record log: %s", err.Error()))
 	}
 }
@@ -302,7 +303,7 @@ func RecordTopupLog(userId int, content *common.Message, callerIp string, paymen
 		Ip:        callerIp,
 		Other:     other.JSONString(),
 	}
-	err := createLog(log)
+	err := log.Insert()
 	if err != nil {
 		common.SysLog(common.LogText("failed to record topup log: %s", err.Error()))
 	}
@@ -348,7 +349,7 @@ func RecordErrorLog(c *gin.Context, userId int, channelId int, modelName string,
 		UpstreamRequestId: upstreamRequestId,
 		Other:             otherStr,
 	}
-	err := createLog(log)
+	err := log.Insert()
 	if err != nil {
 		logger.LogError(c, common.LogText("failed to record log: %s", err.Error()))
 	}
@@ -438,7 +439,7 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 		StandardQuota:     &accounting.StandardQuota,
 		CostQuota:         &accounting.CostQuota,
 	}
-	err := createLog(log)
+	err := log.Insert()
 	if err != nil {
 		logger.LogError(c, common.LogText("failed to record log: %s", err.Error()))
 	}
@@ -528,7 +529,7 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 		log.StandardQuota = &accounting.StandardQuota
 		log.CostQuota = &accounting.CostQuota
 	}
-	err := createLog(log)
+	err := log.Insert()
 	if err != nil {
 		common.SysLog(common.LogText("failed to record task billing log: %s", err.Error()))
 	}

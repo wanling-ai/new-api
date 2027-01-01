@@ -54,17 +54,17 @@ func exportedRequestIds(lines []map[string]any) []any {
 
 // seedExportLogs stores logs of two users: three in the last hour and one
 // from 400 days ago.
-func seedExportLogs(t *testing.T, mainDB *gorm.DB, logDB *gorm.DB, now int64) {
+func seedExportLogs(t *testing.T, mainDB *gorm.DB, now int64) {
 	t.Helper()
 	require.NoError(t, mainDB.Create(&model.Channel{Id: 9, Name: "primary"}).Error)
 	logs := []model.Log{
-		{UserId: 1, Username: "alice", CreatedAt: now - 3600, Type: model.LogTypeConsume, ModelName: "gpt-a", ChannelId: 9, Quota: 10, RequestId: "a-1", Other: `{"admin_info":{"use_channel":["9"]}}`},
+		{UserId: 1, Username: "alice", CreatedAt: now - 3600, Type: model.LogTypeConsume, ModelName: "gpt-a", ChannelId: 9, Quota: 10, StandardQuota: new(20), CostQuota: new(7), RequestId: "a-1", Other: `{"admin_info":{"use_channel":["9"]}}`},
 		{UserId: 2, Username: "bob", CreatedAt: now - 1800, Type: model.LogTypeConsume, ModelName: "gpt-b", ChannelId: 9, Quota: 20, RequestId: "b-1"},
 		{UserId: 1, Username: "alice", CreatedAt: now - 60, Type: model.LogTypeError, ModelName: "gpt-a", RequestId: "a-2"},
 		{UserId: 1, Username: "alice", CreatedAt: now - 400*24*3600, Type: model.LogTypeConsume, ModelName: "gpt-a", RequestId: "a-old"},
 	}
 	for i := range logs {
-		require.NoError(t, logDB.Create(&logs[i]).Error)
+		require.NoError(t, logs[i].Insert())
 	}
 }
 
@@ -128,7 +128,7 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 			require.NoError(t, model.LOG_DB.Raw(versionSQL).Scan(&version).Error)
 			t.Logf("log database: %s %s", tc.kind, version)
 			now := time.Now().Unix()
-			seedExportLogs(t, mainDB, model.LOG_DB, now)
+			seedExportLogs(t, mainDB, now)
 			query := fmt.Sprintf("start_timestamp=%d&end_timestamp=%d", now-2*24*3600, now+3600)
 
 			listed := callLogHandler(t, GetUserLogs, 1, common.RoleCommonUser, query)[0]
@@ -145,12 +145,16 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, float64(1), own[0]["id"], "user exports carry list positions, not row ids")
 			assert.Empty(t, own[1]["channel_name"])
 			assert.NotContains(t, own[1]["other"], "admin_info")
+			assert.NotContains(t, own[1], "standard_quota")
+			assert.NotContains(t, own[1], "cost_quota")
 
 			all := callLogHandler(t, ExportAllLogs, 3, common.RoleAdminUser, query+"&model_name=gpt-%25")
 			require.Len(t, all, 4)
 			assert.Equal(t, []any{"a-2", "b-1", "a-1"}, exportedRequestIds(all))
 			assert.Equal(t, "primary", all[2]["channel_name"])
 			assert.Contains(t, all[2]["other"], "admin_info")
+			assert.EqualValues(t, 20, all[2]["standard_quota"])
+			assert.EqualValues(t, 7, all[2]["cost_quota"])
 			assert.Equal(t, true, all[3]["success"])
 
 			t.Run("usage statistics", verifyLogStatsUserScope)
@@ -171,7 +175,9 @@ func verifyLogStatsUserScope(t *testing.T) {
 		{UserId: 42, Username: "usage-team", Type: model.LogTypeConsume, CreatedAt: now - 300, Quota: 23},
 		{UserId: 42, Username: "usage-team", Type: model.LogTypeConsume, CreatedAt: now, Quota: 5, PromptTokens: 8, CompletionTokens: 2},
 	}
-	require.NoError(t, model.LOG_DB.Create(&logs).Error)
+	for i := range logs {
+		require.NoError(t, logs[i].Insert())
+	}
 
 	selfStat := func(c *gin.Context) {
 		c.Set("username", username)
@@ -235,7 +241,7 @@ func TestLogExportRules(t *testing.T) {
 	useLogExportDatabases(t, db, db, common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
 	require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.Log{}, &model.QuotaData{}))
 	now := time.Now().Unix()
-	seedExportLogs(t, db, db, now)
+	seedExportLogs(t, db, now)
 	logSetting := operation_setting.GetLogSetting()
 	previousSetting := *logSetting
 	t.Cleanup(func() { *logSetting = previousSetting })

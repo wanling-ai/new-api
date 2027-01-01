@@ -208,6 +208,8 @@ export interface LogOtherData {
     use_channel?: number[]
     local_count_tokens?: boolean
     usage_billing_path?: UsageBillingPath | string
+    task_price_source?: 'plugin' | 'model' | 'per_call' | 'ratio'
+    task_price_model?: string
     channel_affinity?: ChannelAffinityInfo
     // Top-up audit fields (type=1, admin only)
     payment_method?: string
@@ -344,6 +346,9 @@ export interface LogOtherData {
     end_error?: string
     errors?: string[]
   }
+  // The upstream failed without returning any output. The channel decides
+  // whether such a failure is charged, so the cost shows which way it went.
+  empty_failure?: boolean
   // Violation fee fields
   violation_fee?: boolean
   violation_fee_code?: string
@@ -351,6 +356,7 @@ export interface LogOtherData {
   fee_quota?: number
   // Task-related fields (for refund logs, type=6)
   is_task?: boolean
+  is_channel_test?: boolean
   // The submitting request returned the task result itself (an immediate
   // result, or an OpenAI Images request the gateway waited on).
   task_sync?: boolean

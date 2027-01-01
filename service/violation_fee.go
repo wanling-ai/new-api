@@ -141,6 +141,10 @@ func ChargeViolationFeeIfNeeded(ctx *gin.Context, relayInfo *relaycommon.RelayIn
 		}
 	}
 
+	feeQuota -= relayInfo.UncollectedQuota
+	if feeQuota <= 0 {
+		return false
+	}
 	model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, feeQuota)
 	model.UpdateChannelUsedQuota(relayInfo.ChannelId, feeQuota)
 
@@ -149,6 +153,9 @@ func ChargeViolationFeeIfNeeded(ctx *gin.Context, relayInfo *relaycommon.RelayIn
 	oai := apiErr.ToOpenAIError(common.UpstreamAddresses(ctx)...)
 
 	other := model.NewLogOther()
+	if relayInfo.UncollectedQuota > 0 {
+		other.SetAdmin("credit_limit_shortfall", relayInfo.UncollectedQuota)
+	}
 	other.MergePublic(map[string]any{
 		"violation_fee":        true,
 		"violation_fee_code":   string(types.ErrorCodeViolationFeeGrokCSAM),

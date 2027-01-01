@@ -72,7 +72,7 @@ func InsertAndBillMidjourneyTask(info *relaycommon.RelayInfo, task *model.Midjou
 	}
 	info.CreditConsumed += task.CreditConsumed
 	if task.Quota > 0 {
-		checkAndSendQuotaNotify(info, task.Quota, 0)
+		checkAndSendQuotaNotify(info)
 	}
 	return true, nil
 }

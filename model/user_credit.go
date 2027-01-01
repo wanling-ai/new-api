@@ -65,6 +65,30 @@ func SetUserCreditLimit(id, limit int) error {
 // SettleWalletQuota applies the difference from the SQL precharge and
 // converts overdraft to credit within the account's remaining limit.
 func SettleWalletQuota(id, prepaid, actual int, usage ...CustomerBillUsage) (credit int, err error) {
+	return SettleWalletWithToken(id, prepaid, actual, nil, usage...)
+}
+func SettleWalletWithToken(id, prepaid, actual int, token *SettlementToken, usage ...CustomerBillUsage) (credit int, err error) {
+	return settleWallet(id, prepaid, actual, token, nil, usage...)
+}
+
+// WalletSettlement reports money actually moved, separately from delivered usage.
+type WalletSettlement struct {
+	Credit      int
+	Uncollected int
+}
+
+// SettleDeliveredWallet caps an already delivered response under the account lock.
+// The caller must record the shortfall separately from the customer debit.
+func SettleDeliveredWallet(id, prepaid, actual int, token *SettlementToken, usage ...CustomerBillUsage) (WalletSettlement, error) {
+	var result WalletSettlement
+	_, err := settleWallet(id, prepaid, actual, token, &result, usage...)
+	if err != nil {
+		return WalletSettlement{}, err
+	}
+	return result, nil
+}
+
+func settleWallet(id, prepaid, actual int, token *SettlementToken, delivered *WalletSettlement, usage ...CustomerBillUsage) (credit int, err error) {
 	if prepaid == 0 && actual == 0 {
 		if len(usage) == 0 {
 			return 0, nil
@@ -78,15 +102,26 @@ func SettleWalletQuota(id, prepaid, actual int, usage ...CustomerBillUsage) (cre
 			return 0, nil
 		}
 	}
-	err = walletTransaction(DB, func(tx *gorm.DB) error {
-		var err error
-		credit, err = settleWalletQuotaTx(tx, id, prepaid, actual, false, usage...)
-		return err
-	})
-	if err != nil {
-		return 0, err
+	result := delivered
+	if result == nil {
+		result = &WalletSettlement{}
 	}
-	syncWalletQuotaCache(id, prepaid-actual+credit, "wallet settlement")
+	err = settlePaired(int64(actual-prepaid), token, id, func(tx *gorm.DB) error {
+		var writeErr error
+		*result = WalletSettlement{}
+		result.Credit, writeErr = applyWalletCharge(tx, id, prepaid, actual, false, delivered, usage...)
+		return writeErr
+	}, result)
+	credit = result.Credit
+	if err != nil {
+		if errors.Is(err, ErrSettlementCommitUnknown) {
+			return 0, fmt.Errorf("%w: %w", ErrWalletCommitUncertain, err)
+		}
+		return 0, fmt.Errorf("%w: %w", ErrWalletSettlementRolledBack, err)
+	}
+	if prepaid-actual+result.Uncollected+credit != 0 {
+		rearmWalletQuotaReminderIfRecovered(id)
+	}
 	return credit, nil
 }
 
@@ -106,9 +141,13 @@ func walletTransaction(db *gorm.DB, apply func(*gorm.DB) error) error {
 	return fmt.Errorf("%w: %w", ErrWalletSettlementRolledBack, err)
 }
 
-// settleWalletQuotaTx applies the fork's bounded overdraft settlement in
+// settleWalletQuotaTx rejects charges beyond the credit ceiling in
 // the same transaction as the final wallet debit or refund.
 func settleWalletQuotaTx(tx *gorm.DB, id, prepaid, actual int, requireAvailable bool, usage ...CustomerBillUsage) (int, error) {
+	return applyWalletCharge(tx, id, prepaid, actual, requireAvailable, nil, usage...)
+}
+
+func applyWalletCharge(tx *gorm.DB, id, prepaid, actual int, requireAvailable bool, delivered *WalletSettlement, usage ...CustomerBillUsage) (int, error) {
 	if prepaid < 0 || actual < 0 {
 		return 0, errors.New("invalid wallet settlement amount")
 	}
@@ -121,8 +160,21 @@ func settleWalletQuotaTx(tx *gorm.DB, id, prepaid, actual int, requireAvailable 
 		return 0, err
 	}
 	delta := actual - prepaid
+	// Quota already excludes every in-flight reservation. Only this request's
+	// own hold may be spent alongside the remaining unreserved capacity.
 	if requireAvailable && row.AvailableWalletQuota() < delta {
 		return 0, ErrLegacyQuotaInsufficient
+	}
+	if row.CreditLimit > 0 || row.CustomerBillingStartedAt > 0 {
+		available := max(0, row.AvailableWalletQuota()+prepaid)
+		if actual > available {
+			if delivered == nil {
+				return 0, ErrLegacyQuotaInsufficient
+			}
+			delivered.Uncollected = actual - available
+			actual = available
+			delta = actual - prepaid
+		}
 	}
 
 	quota := row.Quota - delta

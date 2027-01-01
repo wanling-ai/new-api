@@ -145,7 +145,11 @@ func MidjourneyBillingModelName(action string) string {
 // wallet debit share the transaction with the bill event.
 func (t *Task) ChargeWalletAdjustment(delta int) (won bool, credit int, err error) {
 	before := t.Quota
+	if t.PrivateData.CreditShortfall > 0 {
+		return false, 0, nil
+	}
 	data := t.PrivateData
+	var posted WalletSettlement
 	err = walletTransaction(DB, func(tx *gorm.DB) error {
 		row := tx.Model(&Task{}).Where("id = ? AND user_id = ? AND quota = ?", t.ID, t.UserId, before)
 		claim := row.UpdateColumn("quota", before+delta)
@@ -153,12 +157,13 @@ func (t *Task) ChargeWalletAdjustment(delta int) (won bool, credit int, err erro
 			return claim.Error
 		}
 		var chargeErr error
-		credit, chargeErr = settleWalletQuotaTx(tx, t.UserId, 0, delta, false, t.CustomerBillAdjustment("charge", before))
+		credit, chargeErr = applyWalletCharge(tx, t.UserId, 0, delta, false, &posted, t.CustomerBillAdjustment("charge", before))
 		if chargeErr != nil {
 			return chargeErr
 		}
 		data.CreditConsumed += credit
-		if err := tx.Model(&Task{}).Where("id = ?", t.ID).Update("private_data", data).Error; err != nil {
+		data.CreditShortfall = posted.Uncollected
+		if err := tx.Model(&Task{}).Where("id = ?", t.ID).Updates(map[string]any{"private_data": data, "quota": before + delta - posted.Uncollected}).Error; err != nil {
 			return err
 		}
 		won = true
@@ -167,6 +172,7 @@ func (t *Task) ChargeWalletAdjustment(delta int) (won bool, credit int, err erro
 	if err != nil || !won {
 		return false, 0, err
 	}
+	delta -= posted.Uncollected
 	t.Quota = before + delta
 	t.PrivateData = data
 	syncWalletQuotaCache(t.UserId, credit-delta, "task billing adjustment")

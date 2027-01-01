@@ -38,6 +38,7 @@ export type BillingUsageUnit = 'second' | 'count' | 'token' | 'credit'
 export type BillingUsageFieldSchema = {
   type?: 'number' | 'boolean'
   unit?: BillingUsageUnit
+  maxSeconds?: number
   unitLabel?: string | Record<string, string>
   enum?: string[]
   enumLabels?: Record<string, string | Record<string, string>>
@@ -52,6 +53,7 @@ export type BillingUsageExample = {
 }
 
 export type BillingPluginVariant = {
+  enable_groups?: string[]
   plugin_key: string
   plugin_name: string
   icon?: string
@@ -63,8 +65,11 @@ export type BillingPluginVariant = {
 
 export type PricingModel = {
   billing_plugin_variants?: BillingPluginVariant[]
+  billing_plugin_usage_schemas?: Record<string, BillingUsageSchema>
   // Requests outside the plugin variants still pay the model-level price.
   ordinary_pricing?: boolean
+  ordinary_pricing_groups?: string[]
+  price_unavailable?: boolean
   id: number
   model_name: string
   description?: string

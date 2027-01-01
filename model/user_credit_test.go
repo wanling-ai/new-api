@@ -81,18 +81,22 @@ func TestCreditSettlementCapsAtRemainingCredit(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 
-	credit, err := SettleWalletQuota(id, 2000, 4000)
+	_, err = SettleWalletQuota(id, 2000, 4000)
+	require.ErrorIs(t, err, ErrLegacyQuotaInsufficient)
+	posted, err := SettleDeliveredWallet(id, 2000, 4000, nil)
+	require.Equal(t, 2000, posted.Uncollected)
+	credit := posted.Credit
 	require.NoError(t, err)
 	require.Equal(t, 2000, credit)
 	balance, err := GetUserCreditBalance(id)
 	require.NoError(t, err)
 	require.Equal(t, 5000, balance.CreditUsed)
-	require.Equal(t, -2000, balance.Quota)
+	require.Zero(t, balance.Quota)
 	ok, err = TryReserveUserQuota(id, 1)
 	require.NoError(t, err)
 	require.False(t, ok)
 
-	payCreditForTest(t, id, 7000)
+	payCreditForTest(t, id, 5000)
 	balance, err = GetUserCreditBalance(id)
 	require.NoError(t, err)
 	require.Zero(t, balance.Quota)
@@ -333,17 +337,17 @@ func TestCreditWalletSettlementUsesCommittedCashWithOverlappingReservations(t *t
 	const reservation = 102_240
 
 	for _, tc := range []struct {
-		name       string
-		actual     [2]int
-		credit     [2]int
-		wallet     int
-		walletDebt int64
-		due        string
+		name      string
+		actual    [2]int
+		credit    [2]int
+		wallet    int
+		shortfall int
+		due       string
 	}{
 		{name: "success before refund", actual: [2]int{88_000, 0}, wallet: 12_000, due: "0.00"},
 		{name: "refund before success", actual: [2]int{0, 88_000}, wallet: 12_000, due: "0.00"},
 		{name: "both succeed", actual: [2]int{88_000, 88_000}, credit: [2]int{0, 76_000}, due: "1.37"},
-		{name: "delivered charge exceeds available funds", actual: [2]int{280_000, 0}, credit: [2]int{150_000, 0}, wallet: -30_000, walletDebt: 30_000, due: "3.24"},
+		{name: "delivered charge exceeds available funds", actual: [2]int{280_000, 0}, credit: [2]int{47_760, 0}, shortfall: 132_240, due: "0.86"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			truncateTables(t)
@@ -361,7 +365,11 @@ func TestCreditWalletSettlementUsesCommittedCashWithOverlappingReservations(t *t
 				if actual > 0 {
 					usage = []CustomerBillUsage{{Reference: fmt.Sprintf("overlap-%d", i), OccurredAt: occurredAt}}
 				}
-				credit, err := SettleWalletQuota(id, reservation, actual, usage...)
+				posted, err := SettleDeliveredWallet(id, reservation, actual, nil, usage...)
+				credit := posted.Credit
+				if i == 0 {
+					require.Equal(t, tc.shortfall, posted.Uncollected)
+				}
 				require.NoError(t, err)
 				require.Equal(t, tc.credit[i], credit)
 			}
@@ -378,9 +386,9 @@ func TestCreditWalletSettlementUsesCommittedCashWithOverlappingReservations(t *t
 			require.NoError(t, err)
 			require.Len(t, page.Items, 1)
 			bill := page.Items[0]
-			require.EqualValues(t, tc.actual[0]+tc.actual[1], bill.Totals.Quota)
+			require.EqualValues(t, tc.actual[0]+tc.actual[1]-tc.shortfall, bill.Totals.Quota)
 			require.EqualValues(t, user.CreditUsed, bill.Totals.CreditQuota)
-			require.Equal(t, tc.walletDebt, bill.Totals.WalletDebtQuota)
+			require.Zero(t, bill.Totals.WalletDebtQuota)
 			require.Equal(t, tc.due, bill.OutstandingCNY)
 		})
 	}

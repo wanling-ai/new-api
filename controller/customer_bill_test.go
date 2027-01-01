@@ -50,14 +50,7 @@ func TestCustomerBillStaysDueUntilWalletDebtIsRepaid(t *testing.T) {
 			user := model.User{Username: "wallet-debt-customer", CreditLimit: 50, CustomerBillingStartedAt: start}
 			require.NoError(t, db.Create(&user).Error)
 
-			reserved, err := model.TryReserveUserQuota(user.Id, 7)
-			require.NoError(t, err)
-			require.True(t, reserved)
-			credit, err := model.SettleWalletQuota(user.Id, 7, 100, model.CustomerBillUsage{
-				Reference: "delivered-chat", ModelName: "test-model", OccurredAt: start,
-			})
-			require.NoError(t, err)
-			require.Equal(t, 50, credit)
+			seedLegacyCustomerDebt(t, user.Id, start, "delivered-chat")
 			issued, err := model.IssueMonthlyCustomerBills(t.Context(), issueAt)
 			require.NoError(t, err)
 			require.Equal(t, 1, issued)
@@ -121,10 +114,7 @@ func TestCustomerBillUsesActualCashAfterWalletDebtIsCleared(t *testing.T) {
 	start := issueAt.AddDate(0, -1, 0).Unix()
 	user := model.User{Username: "independent-cash", CreditLimit: 50, CustomerBillingStartedAt: start}
 	require.NoError(t, db.Create(&user).Error)
-	_, err := model.SettleWalletQuota(user.Id, 0, 100, model.CustomerBillUsage{
-		Reference: "overage", ModelName: "text", OccurredAt: start,
-	})
-	require.NoError(t, err)
+	seedLegacyCustomerDebt(t, user.Id, start, "overage")
 	issued, err := model.IssueMonthlyCustomerBills(t.Context(), issueAt)
 	require.NoError(t, err)
 	require.Equal(t, 1, issued)
@@ -232,8 +222,7 @@ func TestCustomerBillTaskRefundOnlyChangesItsPeriod(t *testing.T) {
 	require.NoError(t, err)
 	_, err = model.RecordAdminCashPayment(model.FundEntry{UserId: user.Id, RefId: "paid-older-task", QuotaDelta: 50, CashFen: 5000}, common.RoleRootUser)
 	require.NoError(t, err)
-	_, err = model.SettleWalletQuota(user.Id, 0, 100, model.CustomerBillUsage{Reference: "newer-overage", OccurredAt: newer.Unix()})
-	require.NoError(t, err)
+	seedLegacyCustomerDebt(t, user.Id, newer.Unix(), "newer-overage")
 	_, err = model.IssueMonthlyCustomerBills(t.Context(), current)
 	require.NoError(t, err)
 	page, err := model.ListCustomerBills(user.Id, 10, 0)
@@ -412,4 +401,11 @@ func readCustomerBillPDF(t *testing.T, response *httptest.ResponseRecorder) stri
 	content, err := reader.Page(1).GetPlainText(nil)
 	require.NoError(t, err)
 	return strings.Join(strings.Fields(content), " ")
+}
+
+// Import a pre-ceiling ledger entry for repayment compatibility tests.
+func seedLegacyCustomerDebt(t *testing.T, id int, at int64, ref string) {
+	t.Helper()
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", id).Updates(map[string]any{"quota": -50, "credit_used": 50}).Error)
+	require.NoError(t, model.DB.Create(&model.CustomerBillEvent{UserID: id, EventKey: ref, Kind: "charge", PeriodAt: at, Quota: 100, CreditQuota: 50, RemainingQuota: 50, WalletDebtQuota: 50, Requests: 1, CustomerBillUsage: model.CustomerBillUsage{Reference: ref, ModelName: "test-model", OccurredAt: at}}).Error)
 }

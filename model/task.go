@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -113,10 +114,11 @@ func (m Properties) Value() (driver.Value, error) {
 }
 
 type TaskPrivateData struct {
-	CreditConsumed int    `json:"credit_consumed,omitempty"`
-	Key            string `json:"key,omitempty"`
-	UpstreamTaskID string `json:"upstream_task_id,omitempty"` // 上游真实 task ID
-	ResultURL      string `json:"result_url,omitempty"`       // 任务成功后的结果 URL（视频地址等）
+	CreditShortfall int    `json:"credit_shortfall,omitempty"`
+	CreditConsumed  int    `json:"credit_consumed,omitempty"`
+	Key             string `json:"key,omitempty"`
+	UpstreamTaskID  string `json:"upstream_task_id,omitempty"` // 上游真实 task ID
+	ResultURL       string `json:"result_url,omitempty"`       // 任务成功后的结果 URL（视频地址等）
 	// Execution records safe, immutable request provenance. It lives next to
 	// other private task state so public task DTOs cannot expose it by accident.
 	Execution *TaskExecutionSnapshot `json:"execution,omitempty"`
@@ -222,9 +224,39 @@ func (t *Task) GetUpstreamTaskID() string {
 // 新数据存在 PrivateData.ResultURL 中；旧数据回退到 FailReason（历史兼容）
 func (t *Task) GetResultURL() string {
 	if t.PrivateData.ResultURL != "" {
+		if t.Status == TaskStatusFailure && common.PublicErrorText(t.PrivateData.ResultURL) != t.PrivateData.ResultURL {
+			return ""
+		}
 		return t.PrivateData.ResultURL
 	}
-	return t.FailReason
+	if t.HasLegacyResultURL() {
+		return t.FailReason
+	}
+	return ""
+}
+
+func (t *Task) HasLegacyResultURL() bool {
+	if t.Status == TaskStatusFailure {
+		return false
+	}
+	scheme, rest, ok := strings.Cut(strings.TrimSpace(t.FailReason), ":")
+	return ok && (strings.EqualFold(scheme, "data") || strings.HasPrefix(rest, "//") &&
+		(strings.EqualFold(scheme, "https") || strings.EqualFold(scheme, "http")))
+}
+
+// Older successful tasks use FailReason for their result URL.
+func (t *Task) PublicFailReason() string {
+	if t.Status == TaskStatusSuccess && t.HasLegacyResultURL() {
+		return t.FailReason
+	}
+	return common.PublicErrorText(t.FailReason)
+}
+
+func (t *Task) PublicData() json.RawMessage {
+	if t.Status == TaskStatusFailure && len(t.Data) > 0 {
+		return json.RawMessage(common.PublicErrorFieldsJSON(string(t.Data)))
+	}
+	return t.Data
 }
 
 // GenerateTaskID 生成对外暴露的 task_xxxx 格式 ID
@@ -247,7 +279,7 @@ func (p TaskPrivateData) Value() (driver.Value, error) {
 		// The submit presenter and report still have the in-memory result.
 		p.ResultURL = ""
 	}
-	if p.CreditConsumed == 0 && p.Key == "" && p.UpstreamTaskID == "" && p.ResultURL == "" &&
+	if p.CreditShortfall == 0 && p.CreditConsumed == 0 && p.Key == "" && p.UpstreamTaskID == "" && p.ResultURL == "" &&
 		p.Execution == nil && p.BillingSource == "" && p.SubscriptionId == 0 &&
 		p.TokenId == 0 && p.NodeName == "" && p.BillingContext == nil &&
 		!p.ResponsesBackground && len(p.PluginState) == 0 && p.PollFailures == 0 &&
@@ -405,9 +437,18 @@ func TaskGetAllTasks(startIdx int, num int, queryParams SyncTaskQueryParams) []*
 	return tasks
 }
 
+// unfinishedTasks keeps tasks whose status is neither FAILURE nor SUCCESS.
+// It writes the condition as the ranges around the two terminal statuses
+// (FAILURE sorts before SUCCESS), so the database reads only unfinished rows
+// from the status index instead of scanning every finished task.
+func unfinishedTasks(tx *gorm.DB) *gorm.DB {
+	return tx.Where("status < ? OR (status > ? AND status < ?) OR status > ?",
+		TaskStatusFailure, TaskStatusFailure, TaskStatusSuccess, TaskStatusSuccess)
+}
+
 func GetTimedOutUnfinishedTasks(cutoffUnix int64, limit int) []*Task {
 	var tasks []*Task
-	err := DB.Where("status NOT IN ?", []string{TaskStatusFailure, TaskStatusSuccess}).
+	err := DB.Scopes(unfinishedTasks).
 		Where("submit_time < ?", cutoffUnix).
 		Order("submit_time").
 		Limit(limit).
@@ -422,7 +463,7 @@ func GetAllUnFinishSyncTasks(limit int) []*Task {
 	var tasks []*Task
 	var err error
 	// Upstream progress can reach 100% before the task enters a terminal state.
-	err = DB.Where("status != ?", TaskStatusFailure).Where("status != ?", TaskStatusSuccess).Limit(limit).Order("id").Find(&tasks).Error
+	err = DB.Scopes(unfinishedTasks).Limit(limit).Order("id").Find(&tasks).Error
 	if err != nil {
 		return nil
 	}
@@ -436,8 +477,7 @@ func GetAllUnFinishSyncTasks(limit int) []*Task {
 func HasUnfinishedSyncTasks() bool {
 	var id int64
 	err := DB.Model(&Task{}).
-		Where("status != ?", TaskStatusFailure).
-		Where("status != ?", TaskStatusSuccess).
+		Scopes(unfinishedTasks).
 		Limit(1).
 		Pluck("id", &id).Error
 	return err == nil && id != 0
@@ -589,12 +629,22 @@ func (t *Task) UpdateQuota() error {
 // together. Polling starts as soon as a task row exists.
 func (t *Task) InsertWithWalletSettlement(ctx context.Context, prepaid, tokenReserved int, tokenKey string, omitColumns ...string) error {
 	tokenID := t.PrivateData.TokenId
-	tokenDelta := t.Quota - tokenReserved
+	requested := t.Quota
+	var tokenDelta int
 	err := walletTransaction(DB.WithContext(ctx), func(tx *gorm.DB) error {
-		credit, err := settleWalletQuotaTx(tx, t.UserId, prepaid, t.Quota, false, t.CustomerBillUsage())
+		var posted WalletSettlement
+		credit, err := applyWalletCharge(tx, t.UserId, prepaid, requested, false, &posted, t.CustomerBillUsage())
 		if err != nil {
 			return err
 		}
+		t.Quota = requested - posted.Uncollected
+		if bc := t.PrivateData.BillingContext; bc != nil && bc.CostSnapshot != nil {
+			bc.CostSnapshot.CappedQuote = 0
+			if posted.Uncollected > 0 {
+				bc.CostSnapshot.CappedQuote = requested
+			}
+		}
+		tokenDelta = t.Quota - tokenReserved
 		t.PrivateData.CreditConsumed = credit
 		// Credit charges always produce a consume log, even if repaid before a refund.
 		if bc := t.PrivateData.BillingContext; credit != 0 && bc != nil && bc.CostSnapshot != nil {
@@ -609,6 +659,7 @@ func (t *Task) InsertWithWalletSettlement(ctx context.Context, prepaid, tokenRes
 	})
 	if err != nil {
 		t.PrivateData.CreditConsumed = 0
+		t.Quota = requested
 		return err
 	}
 	syncWalletQuotaCache(t.UserId, prepaid-t.Quota+t.PrivateData.CreditConsumed, "task settlement")

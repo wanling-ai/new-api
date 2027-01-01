@@ -638,6 +638,12 @@ func (t *Task) InsertWithWalletSettlement(ctx context.Context, prepaid, tokenRes
 			return err
 		}
 		t.Quota = requested - posted.Uncollected
+		if bc := t.PrivateData.BillingContext; bc != nil && bc.CostSnapshot != nil {
+			bc.CostSnapshot.CappedQuote = 0
+			if posted.Uncollected > 0 {
+				bc.CostSnapshot.CappedQuote = requested
+			}
+		}
 		tokenDelta = t.Quota - tokenReserved
 		t.PrivateData.CreditConsumed = credit
 		// Credit charges always produce a consume log, even if repaid before a refund.

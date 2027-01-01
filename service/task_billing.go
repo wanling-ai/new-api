@@ -428,8 +428,15 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 	}
 	preConsumedQuota := task.Quota
 	quotaDelta := actualQuota - preConsumedQuota
-
-	if quotaDelta == 0 {
+	// A credit ceiling changes the wallet debit, not the usage already
+	// booked at submission. Preserve the original group ratio for repricing.
+	quoted := preConsumedQuota
+	if bc := task.PrivateData.BillingContext; bc != nil && bc.CostSnapshot != nil && bc.CostSnapshot.CappedQuote > 0 {
+		quoted = bc.CostSnapshot.CappedQuote
+	}
+	costDelta := actualQuota - quoted
+	standard := taskStandardQuota(task, max(costDelta, -costDelta), actualQuota)
+	if quotaDelta == 0 && costDelta == 0 {
 		logger.LogInfo(ctx, common.LogText("task %s pre-consumed quota matches the actual quota (%s, %s)",
 			task.TaskID, logger.LogQuota(actualQuota), reason.Error()))
 		return
@@ -444,14 +451,19 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 	))
 
 	// 调整资金来源
-	changed, creditDelta, err := taskAdjustFunding(task, quotaDelta)
-	if err != nil {
-		logger.LogError(ctx, common.LogText("failed to adjust funding for the difference, task %s: %s", task.TaskID, err.Error()))
-		return
-	}
+	creditDelta := 0
+	if quotaDelta != 0 {
+		var changed bool
+		var err error
+		changed, creditDelta, err = taskAdjustFunding(task, quotaDelta)
+		if err != nil {
+			logger.LogError(ctx, common.LogText("failed to adjust funding for the difference, task %s: %s", task.TaskID, err.Error()))
+			return
+		}
 
-	if !changed {
-		return
+		if !changed {
+			return
+		}
 	}
 
 	// Only the posted share may be charged to the token or refunded later.
@@ -460,6 +472,9 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 		shortfall = task.PrivateData.CreditShortfall
 		quotaDelta -= shortfall
 		actualQuota -= shortfall
+	}
+	if quotaDelta == 0 && standard == 0 {
+		return
 	}
 	taskAdjustTokenQuota(ctx, task, quotaDelta)
 
@@ -476,7 +491,7 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 
 	var logType int
 	var logQuota int
-	if quotaDelta > 0 || shortfall > 0 {
+	if quotaDelta > 0 || (quotaDelta == 0 && costDelta > 0) {
 		logType = model.LogTypeConsume
 		logQuota = quotaDelta
 	} else {
@@ -506,7 +521,9 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 		Group:          task.Group,
 		Other:          other,
 		NodeName:       task.PrivateData.NodeName,
-		StandardQuota:  taskStandardQuota(task, logQuota+shortfall, actualQuota+shortfall),
+		StandardQuota:  standard,
+		ReverseCost:    costDelta < 0,
+		CostOnly:       quotaDelta == 0,
 	})
 }
 

@@ -225,3 +225,93 @@ func TestTimedOutCreditTaskKeepsRefundRetryable(t *testing.T) {
 	require.Zero(t, balance.Quota)
 	require.EqualValues(t, 1, countLogs(t))
 }
+
+// The supplier has already booked the full quote even when only part of the
+// customer charge fitted on the line. Replay a stale callback after settlement.
+func TestCappedTaskSupplierSettlement(t *testing.T) {
+	previous := common.DataExportEnabled
+	common.DataExportEnabled = true
+	t.Cleanup(func() { common.DataExportEnabled = previous })
+	require.NoError(t, model.DB.AutoMigrate(&model.QuotaData{}))
+	for _, tc := range []struct {
+		name                                string
+		final, limit, payment, posted, cost int
+	}{
+		{"same quote", 120, 100, 0, 100, 60},
+		{"higher limit", 120, 200, 0, 120, 60},
+		{"repayment", 120, 100, 30, 120, 60},
+		{"cost correction only", 100, 100, 0, 100, 50},
+		{"smaller quote still capped", 110, 100, 0, 100, 55},
+		{"customer pays more while cost falls", 110, 200, 0, 110, 55},
+		{"partial refund", 80, 100, 0, 80, 40},
+		{"partial refund after repayment", 80, 100, 100, 80, 40},
+		{"failure", 0, 100, 0, 0, 0},
+		{"failure after repayment", 0, 100, 100, 0, 0},
+		{"extra supplier usage", 140, 100, 0, 100, 70},
+		{"extra usage with raised limit", 140, 200, 0, 140, 70},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			truncate(t)
+			model.SaveQuotaDataCache()
+			require.NoError(t, model.DB.Exec("DELETE FROM quota_data").Error)
+			c, info := openCreditTestSession(t, 80)
+			require.NoError(t, model.DB.Model(&model.Channel{}).Where("id=?", info.ChannelId).Update("cost_ratio", 0.5).Error)
+			info.TaskRelayInfo = &relaycommon.TaskRelayInfo{}
+			info.PriceData.Quota = 120
+			info.PriceData.StandardQuota = 120
+			task := makeTask(info.UserId, info.ChannelId, 120, info.TokenId, BillingSourceWallet, 0)
+			task.PrivateData.BillingContext.CostSnapshot = model.NewTaskCostSnapshot(info.ChannelId, info.ChannelOtherSettings, "test-model", 120, nil)
+			require.NoError(t, info.Billing.(*BillingSession).InsertWalletTask(t.Context(), task))
+			require.NoError(t, SettleBilling(c, info, 120, task.CustomerBillUsage()))
+			LogTaskConsumption(c, info, task)
+			require.Equal(t, 100, task.Quota)
+			require.Equal(t, new(60), getLastLog(t).CostQuota)
+			if tc.limit > 100 {
+				require.NoError(t, model.SetUserCreditLimit(info.UserId, tc.limit))
+			}
+			if tc.payment > 0 {
+				entry := model.FundEntry{UserId: info.UserId, QuotaDelta: int64(tc.payment), CashFen: int64(tc.payment), RefId: "receipt-" + task.TaskID}
+				_, err := model.RecordAdminCashPayment(entry, common.RoleRootUser)
+				require.NoError(t, err)
+				_, err = model.RecordAdminCashPayment(entry, common.RoleRootUser)
+				require.ErrorIs(t, err, model.ErrPaymentReferenceRecorded)
+			}
+			var first, retry model.Task
+			require.NoError(t, model.DB.First(&first, task.ID).Error)
+			require.NoError(t, model.DB.First(&retry, task.ID).Error)
+			var rows int64
+			for i, poll := range []*model.Task{&first, &retry} {
+				poll.Status = model.TaskStatusSuccess
+				if tc.final == 0 {
+					poll.Status = model.TaskStatusFailure
+				}
+				won, err := commitTerminalTask(t.Context(), &mockAdaptor{adjustReturn: tc.final}, poll, task.Status, &relaycommon.TaskInfo{Status: string(poll.Status)})
+				require.NoError(t, err)
+				require.Equal(t, i == 0, won)
+				if i == 0 {
+					rows = countLogs(t)
+				} else {
+					require.Equal(t, rows, countLogs(t))
+				}
+			}
+			var stored model.Task
+			require.NoError(t, model.DB.First(&stored, task.ID).Error)
+			require.Equal(t, tc.posted, stored.Quota)
+			balance, err := model.GetUserCreditBalance(info.UserId)
+			require.NoError(t, err)
+			require.Equal(t, max(0, tc.posted-tc.payment), balance.CreditUsed)
+			require.Equal(t, max(0, tc.payment-tc.posted), balance.Quota)
+			require.Equal(t, tc.posted, 250-getTokenRemainQuota(t, info.TokenId))
+			var bill int64
+			require.NoError(t, model.DB.Model(&model.CustomerBillEvent{}).Where("user_id=?", info.UserId).Select("COALESCE(sum(quota),0)").Scan(&bill).Error)
+			require.EqualValues(t, tc.posted, bill)
+			model.SaveQuotaDataCache()
+			for _, table := range []any{&model.Log{}, &model.QuotaData{}} {
+				var booked struct{ Standard, Cost int }
+				require.NoError(t, model.DB.Model(table).Where("user_id=?", info.UserId).Select("sum(standard_quota) AS standard, sum(cost_quota) AS cost").Scan(&booked).Error)
+				require.Equal(t, tc.final, booked.Standard)
+				require.Equal(t, tc.cost, booked.Cost)
+			}
+		})
+	}
+}

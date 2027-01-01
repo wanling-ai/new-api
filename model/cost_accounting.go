@@ -34,6 +34,9 @@ type consumeCostAccounting struct {
 
 // Refunds use the amount and purchase rate booked at submission.
 type TaskCostSnapshot struct {
+	// CappedQuote is the group-priced quote before the submission credit cap.
+	// Zero means no cap was applied, or a legacy task without this information.
+	CappedQuote   int     `json:"capped_quote,omitempty"`
 	StandardQuota int     `json:"standard_quota"`
 	Ratio         float64 `json:"ratio"`
 	LogDisabled   bool    `json:"log_disabled,omitempty"`
@@ -81,7 +84,7 @@ func newConsumeCostAccounting(ratio float64, standard int, other *LogOther) cons
 func (p RecordTaskBillingLogParams) taskCost(other *LogOther) consumeCostAccounting {
 	var snap *billingexpr.BillingSnapshot
 	if bc := p.TaskBilling; bc != nil {
-		if basis := bc.CostSnapshot; p.LogType == LogTypeRefund && basis != nil {
+		if basis := bc.CostSnapshot; (p.LogType == LogTypeRefund || p.ReverseCost) && basis != nil {
 			// Cap the reversal at the booked amount and preserve its rounding.
 			remaining := max(0, basis.StandardQuota-p.StandardQuota)
 			adjustment := newConsumeCostAccounting(basis.Ratio, remaining, other)

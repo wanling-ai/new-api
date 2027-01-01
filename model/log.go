@@ -484,10 +484,12 @@ type RecordTaskBillingLogParams struct {
 	NodeName       string // 任务发起节点；为空时回退当前节点
 	StandardQuota  int
 	TaskBilling    *TaskBillingContext
+	ReverseCost    bool // A lower supplier charge can coincide with a customer top-up.
+	CostOnly       bool // No user charge or additional request.
 }
 
 func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
-	if params.LogType == LogTypeConsume && !common.LogConsumeEnabled && params.CreditConsumed == 0 {
+	if params.LogType == LogTypeConsume && !common.LogConsumeEnabled && params.CreditConsumed == 0 && !params.CostOnly {
 		return
 	}
 	username, _ := GetUsernameById(params.UserId, false)
@@ -501,7 +503,7 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 	other := params.Other
 	var accounting consumeCostAccounting
 	recordCost := params.LogType == LogTypeConsume
-	if bc := params.TaskBilling; params.LogType == LogTypeRefund && bc != nil {
+	if bc := params.TaskBilling; (params.LogType == LogTypeRefund || params.ReverseCost || params.CostOnly) && bc != nil {
 		recordCost = bc.CostSnapshot != nil && bc.CostSnapshot.logEnabled()
 	}
 	if recordCost {
@@ -541,7 +543,7 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 		// The dashboard counts consume entries, including top-ups. A cost
 		// reversal does not change the original request count or gross usage.
 		count, quota := 0, 0
-		if params.LogType == LogTypeConsume {
+		if params.LogType == LogTypeConsume && !params.CostOnly {
 			count, quota = 1, params.Quota
 		}
 		logQuotaData(QuotaDataLogParams{

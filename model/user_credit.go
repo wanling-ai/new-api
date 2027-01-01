@@ -65,6 +65,9 @@ func SetUserCreditLimit(id, limit int) error {
 // SettleWalletQuota applies the difference from the SQL precharge and
 // converts overdraft to credit within the account's remaining limit.
 func SettleWalletQuota(id, prepaid, actual int, usage ...CustomerBillUsage) (credit int, err error) {
+	return SettleWalletWithToken(id, prepaid, actual, nil, usage...)
+}
+func SettleWalletWithToken(id, prepaid, actual int, token *SettlementToken, usage ...CustomerBillUsage) (credit int, err error) {
 	if prepaid == 0 && actual == 0 {
 		if len(usage) == 0 {
 			return 0, nil
@@ -78,15 +81,20 @@ func SettleWalletQuota(id, prepaid, actual int, usage ...CustomerBillUsage) (cre
 			return 0, nil
 		}
 	}
-	err = walletTransaction(DB, func(tx *gorm.DB) error {
-		var err error
-		credit, err = settleWalletQuotaTx(tx, id, prepaid, actual, false, usage...)
-		return err
-	})
+	err = settlePaired(int64(actual-prepaid), token, id, func(tx *gorm.DB) error {
+		var writeErr error
+		credit, writeErr = settleWalletQuotaTx(tx, id, prepaid, actual, false, usage...)
+		return writeErr
+	}, &credit)
 	if err != nil {
-		return 0, err
+		if errors.Is(err, ErrSettlementCommitUnknown) {
+			return 0, fmt.Errorf("%w: %w", ErrWalletCommitUncertain, err)
+		}
+		return 0, fmt.Errorf("%w: %w", ErrWalletSettlementRolledBack, err)
 	}
-	syncWalletQuotaCache(id, prepaid-actual+credit, "wallet settlement")
+	if prepaid-actual+credit != 0 {
+		rearmWalletQuotaReminderIfRecovered(id)
+	}
 	return credit, nil
 }
 

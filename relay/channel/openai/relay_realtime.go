@@ -38,6 +38,7 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 	var usageMu sync.Mutex
 	var localUsage, totalUsage dto.RealtimeUsage
 	var previousCost int
+	var pending *dto.RealtimeUsage
 	usageClosed := false
 
 	// Both readers use and update the session's tools, audio formats and token estimates.
@@ -87,6 +88,10 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 		}
 
 		cost, err := preConsumeUsage(c, info, observed, &totalUsage, &previousCost)
+		if err != nil && !info.RealtimeCommitUnknown && !service.CumulativeRealtimeUsage(info) {
+			copyUsage := *observed
+			pending = &copyUsage
+		}
 		localUsage = dto.RealtimeUsage{}
 		return cost, err
 	}
@@ -247,7 +252,12 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 	usageMu.Lock()
 	defer usageMu.Unlock()
 	usageClosed = true
-	addRealtimeUsage(&totalUsage, &localUsage)
+	if !info.RealtimeCommitUnknown && pending != nil {
+		_, _ = service.PreWssConsumeQuota(c, info, pending)
+	}
+	if localUsage.TotalTokens > 0 {
+		_, _ = preConsumeUsage(c, info, &localUsage, &totalUsage, &previousCost)
+	}
 	return nil, &totalUsage
 }
 
@@ -255,6 +265,9 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 // reserve its full cost. The plugin receives only this response's share.
 func preConsumeUsage(ctx *gin.Context, info *relaycommon.RelayInfo, usage, total *dto.RealtimeUsage, previousCost *int) (int, error) {
 	addRealtimeUsage(total, usage)
+	if !service.CumulativeRealtimeUsage(info) {
+		return service.PreWssConsumeQuota(ctx, info, usage)
+	}
 	cost, err := service.PreWssConsumeQuota(ctx, info, total)
 	if err != nil {
 		return 0, fmt.Errorf("error consume usage: %w", err)

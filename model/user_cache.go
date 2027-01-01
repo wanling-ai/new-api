@@ -177,6 +177,7 @@ func syncWalletQuotaCache(userId int, quota int, operation string) {
 	if err := cacheIncrUserQuota(userId, int64(quota)); err != nil {
 		common.SysLog(common.LogText("failed to sync %s to user quota cache: %s", operation, err.Error()))
 	}
+	rearmWalletQuotaReminderIfRecovered(userId)
 }
 
 // Helper functions to get individual fields if needed

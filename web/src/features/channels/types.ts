@@ -104,6 +104,7 @@ export const channelSchema = z.object({
   tag: z.string().nullish(),
   setting: z.string().nullish(),
   param_override: z.string().nullish(),
+  has_param_override: z.boolean().optional(),
   header_override: z.string().nullish(),
   remark: z.string().default(''),
   max_input_tokens: z.number().default(0),
@@ -137,6 +138,7 @@ export interface ChannelSettings {
   http_protocol?: 'auto' | 'http1' | string
   http2_connection_shards?: number
   tls_insecure_skip_verify?: boolean
+  no_charge_empty_failure?: boolean
 }
 
 export interface ChannelOtherSettings {
@@ -165,6 +167,7 @@ export interface ChannelOtherSettings {
   advanced_custom?: AdvancedCustomConfig
   /** The values of the bound plugin's channel settings (type 61). */
   plugin_config?: Record<string, unknown>
+  plugin_routes?: Record<string, boolean>
 }
 
 export interface AdvancedCustomConfig {

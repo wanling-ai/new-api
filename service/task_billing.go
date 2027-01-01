@@ -31,7 +31,7 @@ func (s *BillingSession) InsertWalletTask(ctx context.Context, task *model.Task,
 		return s.fundingErr
 	}
 	wallet, ok := s.funding.(*WalletFunding)
-	if !ok || s.fundingSettled || s.refunded {
+	if !ok || s.settling || s.fundingSettled || s.refunded {
 		return errors.New("wallet session is not available for task settlement")
 	}
 	if s.relayInfo.IsPlayground {
@@ -75,6 +75,33 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model
 			logContent = append(logContent, common.NewMessage("Billing parameters: {{params}}", map[string]any{"params": strings.Join(contents, ", ")}))
 		}
 	}
+	other := TaskConsumptionOther(c, info, task)
+	var cost *model.TaskCostSnapshot
+	if task != nil && task.PrivateData.BillingContext != nil {
+		cost = task.PrivateData.BillingContext.CostSnapshot
+	}
+	model.RecordConsumeLog(c, info.UserId, model.RecordConsumeLogParams{
+		TaskCost:       cost,
+		CreditConsumed: info.CreditConsumed,
+		ChannelId:      info.ChannelId,
+		ModelName:      info.OriginModelName,
+		TokenName:      tokenName,
+		Quota:          info.PriceData.Quota,
+		Content:        logContent,
+		TokenId:        info.TokenId,
+		Group:          info.UsingGroup,
+		Other:          other,
+		// Task submit billing tracks the group-ratio-1 charge alongside Quota.
+		StandardQuota: info.PriceData.StandardQuota,
+	})
+	model.UpdateUserUsedQuotaAndRequestCount(info.UserId, info.PriceData.Quota)
+	model.UpdateChannelUsedQuota(info.ChannelId, info.PriceData.Quota)
+}
+
+// TaskConsumptionOther records the same provider, validated usage and pricing
+// snapshot for a completed task and a channel-test quote. Quoting a test must
+// not increment the user's or channel's usage counters.
+func TaskConsumptionOther(c *gin.Context, info *relaycommon.RelayInfo, task *model.Task) *model.LogOther {
 	other := model.NewLogOther()
 	other.SetPublic("is_task", true)
 	other.SetPublic("request_path", c.Request.URL.Path)
@@ -110,26 +137,15 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model
 		other.SetAdmin("request_plugins", info.RequestPluginSteps)
 	}
 	appendRequestPluginRecord(info, other)
-	var cost *model.TaskCostSnapshot
-	if task != nil && task.PrivateData.BillingContext != nil {
-		cost = task.PrivateData.BillingContext.CostSnapshot
+	if info.IsChannelTest {
+		other.SetPublic("is_channel_test", true)
+		AppendTaskPluginContextAuditInfo(c, other)
 	}
-	model.RecordConsumeLog(c, info.UserId, model.RecordConsumeLogParams{
-		TaskCost:       cost,
-		CreditConsumed: info.CreditConsumed,
-		ChannelId:      info.ChannelId,
-		ModelName:      info.OriginModelName,
-		TokenName:      tokenName,
-		Quota:          info.PriceData.Quota,
-		Content:        logContent,
-		TokenId:        info.TokenId,
-		Group:          info.UsingGroup,
-		Other:          other,
-		// Task submit billing tracks the group-ratio-1 charge alongside Quota.
-		StandardQuota: info.PriceData.StandardQuota,
-	})
-	model.UpdateUserUsedQuotaAndRequestCount(info.UserId, info.PriceData.Quota)
-	model.UpdateChannelUsedQuota(info.ChannelId, info.PriceData.Quota)
+	if info.TaskPriceSource != "" {
+		other.SetAdmin("task_price_source", info.TaskPriceSource)
+		other.SetAdmin("task_price_model", info.TaskPriceModel)
+	}
+	return other
 }
 
 // ---------------------------------------------------------------------------
@@ -156,7 +172,7 @@ func taskIsSubscription(task *model.Task) bool {
 // the persisted quota before returning cash or reversing outstanding debt.
 func taskAdjustFunding(task *model.Task, delta int) (changed bool, credit int, err error) {
 	if taskIsSubscription(task) {
-		err = model.PostConsumeUserSubscriptionDelta(task.PrivateData.SubscriptionId, int64(delta))
+		_, err = model.SettleUserSubscriptionDelta(task.PrivateData.SubscriptionId, int64(delta))
 	} else if delta > 0 {
 		if task.ID > 0 {
 			return task.ChargeWalletAdjustment(delta)

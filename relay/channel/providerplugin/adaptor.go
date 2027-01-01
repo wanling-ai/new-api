@@ -207,7 +207,7 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 	}
 
 	ctx := c.Request.Context()
-	input := jsplugin.ConvertInput{Path: c.Request.URL.Path, Model: info.UpstreamModelName, Stream: info.IsStream}
+	input := jsplugin.ConvertInput{Path: common.NormalizeRelayPath(c.Request.URL.Path), Model: info.UpstreamModelName, Stream: info.IsStream}
 	// files are the client's uploaded files by reference, nil for a JSON
 	// request.
 	var files map[string]*multipart.FileHeader
@@ -229,6 +229,10 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 	formOrFile := false
 	if pluginRoute {
 		if first, err = a.plugin.CallConvertRequest(ctx, a.hookContext(c, info), input); err != nil {
+			var upstreamErr *jsplugin.UpstreamError
+			if errors.As(err, &upstreamErr) {
+				return nil, convertRequestError(upstreamErr, info.RelayFormat)
+			}
 			return nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 		}
 		if first.WebSocket != nil {
@@ -526,7 +530,9 @@ func (a *Adaptor) bind(c *gin.Context, info *relaycommon.RelayInfo) error {
 	if c.Request != nil && c.Request.URL != nil {
 		path = c.Request.URL.Path
 	}
-	route, ok := a.plugin.Meta.ChannelRelayRoute(info.ChannelOtherSettings.PluginRoutes, strings.Split(path, "?")[0], info.OriginModelName)
+	path, _, _ = strings.Cut(path, "?")
+	path = common.NormalizeRelayPath(path)
+	route, ok := a.plugin.Meta.ChannelRelayRoute(info.ChannelOtherSettings.PluginRoutes, path, info.OriginModelName)
 	if !ok {
 		return fmt.Errorf("plugin %s has no relay route for %s and model %s", a.plugin.Meta.Key, path, info.OriginModelName)
 	}
@@ -594,7 +600,7 @@ func (a *Adaptor) credentialContext(info *relaycommon.RelayInfo) jsplugin.Creden
 func (a *Adaptor) hookContext(c *gin.Context, info *relaycommon.RelayInfo) jsplugin.HookContext {
 	hookCtx := jsplugin.HookContext{BaseURL: info.ChannelBaseUrl, Config: a.config, Token: a.token}
 	if c != nil && c.Request != nil && c.Request.URL != nil {
-		hookCtx.Path = c.Request.URL.Path
+		hookCtx.Path = common.NormalizeRelayPath(c.Request.URL.Path)
 	}
 	return hookCtx
 }
@@ -706,7 +712,7 @@ func (a *Adaptor) prepare(c *gin.Context, info *relaycommon.RelayInfo, body []by
 		}
 	}
 	prepared, err := a.plugin.CallPrepareRequest(c.Request.Context(), a.hookContext(c, info), jsplugin.PrepareInput{
-		Path:         c.Request.URL.Path,
+		Path:         common.NormalizeRelayPath(c.Request.URL.Path),
 		UpstreamPath: upstreamPath,
 		Model:        info.UpstreamModelName,
 		Stream:       info.IsStream,
@@ -780,6 +786,31 @@ func firstValues(header http.Header) map[string]string {
 		values[name] = header.Get(name)
 	}
 	return values
+}
+
+func convertRequestError(upstreamErr *jsplugin.UpstreamError, format types.RelayFormat) *types.NewAPIError {
+	status := cmp.Or(upstreamErr.Status, http.StatusBadRequest)
+	errType := cmp.Or(upstreamErr.Type, "invalid_request_error")
+	detail := types.OpenAIError{
+		Message: upstreamErr.Message,
+		Type:    errType,
+	}
+	if format == types.RelayFormatClaude {
+		// ToClaudeError serializes OpenAIError.Code as the Claude error type;
+		// preserve the requested error type (or default invalid_request_error).
+		detail.Code = errType
+	} else if upstreamErr.Code != "" {
+		detail.Code = upstreamErr.Code
+	}
+	// Keep the plugin's text solely in clientDetail so host billing/policy
+	// classifiers (such as violation-fee markers) never act on local rejections.
+	return types.NewErrorWithStatusCode(
+		errors.New("request rejected by provider plugin"),
+		types.ErrorCodeInvalidRequest,
+		status,
+		types.ErrOptionWithSkipRetry(),
+		types.ErrOptionWithClientDetail(detail),
+	)
 }
 
 // upstreamErrorResponse is the error a converter hook returned, as an

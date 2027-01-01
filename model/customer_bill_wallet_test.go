@@ -8,6 +8,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// Seed historical debt produced before the hard limit. New charges must
+// never manufacture these rows to exercise repayment and refund compatibility.
+func seedHistoricalOverage(t *testing.T, id, cash, credit, held, amount, debt int, fact CustomerBillUsage) {
+	t.Helper()
+	require.NoError(t, DB.Model(&User{}).Where("id = ?", id).Updates(map[string]any{"quota": cash, "credit_used": credit, "wallet_reserved_quota": held}).Error)
+	require.NoError(t, recordCustomerBillCharge(DB, id, amount, credit, int64(debt), fact))
+}
+
 func TestWalletBillIgnoresOtherRequestsReservations(t *testing.T) {
 	truncateTables(t)
 	testCustomerBillCurrency(t, 1, 1)
@@ -23,15 +31,12 @@ func TestWalletBillIgnoresOtherRequestsReservations(t *testing.T) {
 		require.True(t, reserved)
 	}
 
-	_, err := SettleWalletQuota(user.Id, 20, 40, CustomerBillUsage{
+	seedHistoricalOverage(t, user.Id, -10, 0, 50, 40, 0, CustomerBillUsage{
 		Reference: "settled-with-active-reservation", OccurredAt: start,
 	})
-	require.NoError(t, err)
-	_, err = SettleWalletQuota(user.Id, 0, 50, CustomerBillUsage{
+	seedHistoricalOverage(t, user.Id, -60, 0, 50, 50, 10, CustomerBillUsage{
 		Reference: "wallet-overage-with-active-reservation", OccurredAt: start + 1,
 	})
-	require.NoError(t, err)
-
 	issued, err := issueNextMonthlyCustomerBill(t.Context(), user.Id, issueAt)
 	require.NoError(t, err)
 	require.True(t, issued)
@@ -69,10 +74,9 @@ func testWalletBillPaysOldestBillIndependently(t *testing.T) {
 	december := november.AddDate(0, 1, 0)
 	require.NoError(t, DB.Model(&user).UpdateColumn("credit_limit", 50).Error)
 	startCustomerBillingForTest(t, user.Id, october.Unix())
-	_, err := SettleWalletQuota(user.Id, 0, 100, CustomerBillUsage{
+	seedHistoricalOverage(t, user.Id, -50, 50, 0, 100, 50, CustomerBillUsage{
 		Reference: "october-wallet-and-credit", OccurredAt: october.Unix(),
 	})
-	require.NoError(t, err)
 	issued, err := issueNextMonthlyCustomerBill(t.Context(), user.Id, november)
 	require.NoError(t, err)
 	require.True(t, issued)
@@ -120,11 +124,11 @@ func TestTaskRefundCancelsItsUnpaidWalletDebt(t *testing.T) {
 	testCustomerBillCurrency(t, 1, 1)
 	user := createCustomerBillPaymentTestUser(t)
 	require.NoError(t, SetUserCreditLimit(user.Id, 50))
-	reserved, err := TryReserveUserQuota(user.Id, 7)
-	require.NoError(t, err)
-	require.True(t, reserved)
+
 	task := Task{UserId: user.Id, TaskID: "task-wallet-overage", Quota: 100, Status: TaskStatusSubmitted}
-	require.NoError(t, task.InsertWithWalletSettlement(t.Context(), 7, 0, ""))
+	task.PrivateData.CreditConsumed = 50
+	require.NoError(t, task.Insert())
+	seedHistoricalOverage(t, user.Id, -50, 50, 0, 100, 50, task.CustomerBillUsage())
 	issueAt := CustomerBillMonthStart(time.Now()).AddDate(0, 1, 0)
 	issued, err := issueNextMonthlyCustomerBill(t.Context(), user.Id, issueAt)
 	require.NoError(t, err)

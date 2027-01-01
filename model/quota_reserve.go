@@ -252,8 +252,15 @@ func ReserveDeliveredUserQuota(id, quota int) error {
 	if quota < 0 {
 		return errors.New("quota cannot be negative")
 	}
-	if err := DB.Model(&User{}).Where("id = ?", id).Updates(walletReservationDelta(quota)).Error; err != nil {
-		return err
+	if quota == 0 {
+		return nil
+	}
+	result := DB.Model(&User{}).Where("id = ? AND ((credit_limit = 0 AND customer_billing_started_at = 0) OR quota - ? >= -CASE WHEN credit_limit > credit_used THEN credit_limit - credit_used ELSE 0 END)", id, quota).Updates(walletReservationDelta(quota))
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return ErrLegacyQuotaInsufficient
 	}
 	syncWalletQuotaCache(id, -quota, "wallet precharge")
 	return nil

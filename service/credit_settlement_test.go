@@ -180,10 +180,11 @@ func TestCreditTaskPublishesOnlyAfterTokenDeltaIsCharged(t *testing.T) {
 	session := info.Billing.(*BillingSession)
 	record := makeTask(info.UserId, info.ChannelId, 120, info.TokenId, BillingSourceWallet, 0)
 	require.NoError(t, session.InsertWalletTask(t.Context(), record))
-	require.Equal(t, 130, getTokenRemainQuota(t, info.TokenId))
-
+	require.Equal(t, 100, record.Quota)
+	require.Equal(t, 20, info.UncollectedQuota)
+	require.Equal(t, 150, getTokenRemainQuota(t, info.TokenId))
 	require.NoError(t, SettleBilling(c, info, 120))
-	require.Equal(t, 130, getTokenRemainQuota(t, info.TokenId))
+	require.Equal(t, 150, getTokenRemainQuota(t, info.TokenId))
 	require.True(t, RefundTaskQuota(t.Context(), record, "failed"))
 	require.Equal(t, 250, getTokenRemainQuota(t, info.TokenId))
 }

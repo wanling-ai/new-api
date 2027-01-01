@@ -547,11 +547,12 @@ func postConsumeQuota(relayInfo *relaycommon.RelayInfo, quota int, preConsumedQu
 		if usage != nil {
 			facts = append(facts, *usage)
 		}
-		credit, err := model.SettleWalletWithToken(relayInfo.UserId, 0, quota, token, facts...)
+		result, err := model.SettleDeliveredWallet(relayInfo.UserId, 0, quota, token, facts...)
 		if err != nil {
 			return err
 		}
-		relayInfo.CreditConsumed += credit
+		relayInfo.CreditConsumed += result.Credit
+		relayInfo.UncollectedQuota = result.Uncollected
 	} else if err := model.SettleWalletDelta(relayInfo.UserId, quota, token); err != nil {
 		return err
 	}

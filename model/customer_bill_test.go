@@ -291,6 +291,7 @@ func TestCustomerBillDatabaseMatrix(t *testing.T) {
 			t.Run("newer credit settles before wallet crediting while cash goes to the oldest bill", testWalletBillPaysOldestBillIndependently)
 			t.Run("ledger gaps without receipts require review", testCustomerBillGapWithoutReceipt)
 			t.Run("Midjourney task identity", testCustomerBillMidjourneyTaskIdentity)
+			t.Run("overlapping delivered charges cannot exceed credit", testConcurrentDeliveredCreditCeiling)
 			t.Run("automatic billing on credit grant", testCustomerBillStartsOnCreditGrant)
 			t.Run("credit grant rolls back if opening fails", testCustomerBillCreditGrantRollsBack)
 			t.Run("existing credit starts billing on first use", testCustomerBillStartsOnExistingCreditUsage)
@@ -1149,4 +1150,43 @@ func TestCustomerBillFirstRunIncludesAllCompletedMonths(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 2, issued)
 	require.EqualValues(t, 2, page.Total, "tracked October consumption must have its own bill after November scheduling was missed")
+}
+
+func testConcurrentDeliveredCreditCeiling(t *testing.T) {
+	id := common.GetUUID()[:10]
+	user := User{Username: "cap-" + id, AffCode: id, CreditLimit: 100}
+	require.NoError(t, DB.Create(&user).Error)
+	for range 2 {
+		ok, err := TryReserveUserQuota(user.Id, 30)
+		require.NoError(t, err)
+		require.True(t, ok)
+	}
+	type result struct {
+		settlement WalletSettlement
+		err        error
+	}
+	out := make(chan result, 2)
+	start := make(chan struct{})
+	for _, ref := range []string{"A", "B"} {
+		go func() {
+			<-start
+			posted, err := SettleDeliveredWallet(user.Id, 30, 80, nil, CustomerBillUsage{Reference: ref})
+			out <- result{posted, err}
+		}()
+	}
+	close(start)
+	a, b := <-out, <-out
+	require.NoError(t, a.err)
+	require.NoError(t, b.err)
+	require.ElementsMatch(t, []int{70, 30}, []int{a.settlement.Credit, b.settlement.Credit})
+	require.Equal(t, 60, a.settlement.Uncollected+b.settlement.Uncollected)
+	require.NoError(t, DB.First(&user, user.Id).Error)
+	require.Equal(t, 100, user.CreditUsed)
+	require.Zero(t, user.Quota)
+	require.Zero(t, user.WalletReservedQuota)
+	var charges []CustomerBillEvent
+	require.NoError(t, DB.Where("user_id=? AND kind=?", user.Id, customerBillCharge).Find(&charges).Error)
+	require.Len(t, charges, 2)
+	require.EqualValues(t, 100, charges[0].Quota+charges[1].Quota)
+	require.Zero(t, charges[0].WalletDebtQuota+charges[1].WalletDebtQuota)
 }

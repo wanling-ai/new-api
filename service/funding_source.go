@@ -34,6 +34,7 @@ var ErrInsufficientWalletQuota = errors.New("wallet quota insufficient")
 
 type WalletFunding struct {
 	userId         int
+	uncollected    int
 	creditConsumed int
 	consumed       int // 实际预扣的用户额度
 }
@@ -54,6 +55,9 @@ func (w *WalletFunding) reserve(amount int, requireAvailable bool) error {
 		reserved, err = model.TryReserveUserQuota(w.userId, amount)
 	} else {
 		err = model.ReserveDeliveredUserQuota(w.userId, amount)
+		if errors.Is(err, model.ErrLegacyQuotaInsufficient) {
+			return ErrInsufficientWalletQuota
+		}
 		reserved = err == nil
 	}
 	if err != nil {
@@ -72,9 +76,10 @@ func (w *WalletFunding) Settle(delta int, token *model.SettlementToken) error {
 }
 
 func (w *WalletFunding) settle(delta int, token *model.SettlementToken, usage ...model.CustomerBillUsage) error {
-	credit, err := model.SettleWalletWithToken(w.userId, w.consumed, w.consumed+delta, token, usage...)
+	result, err := model.SettleDeliveredWallet(w.userId, w.consumed, w.consumed+delta, token, usage...)
 	if err == nil {
-		w.creditConsumed = credit
+		w.creditConsumed = result.Credit
+		w.uncollected = result.Uncollected
 	}
 	return err
 }

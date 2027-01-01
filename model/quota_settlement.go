@@ -117,9 +117,9 @@ func settleQuota(delta int64, token *SettlementToken, walletID int, subscription
 	return settlePaired(delta, token, walletID, subscription, nil)
 }
 
-// credit is the part of a wallet charge covered by the credit line.
-// Only the cash delta is reflected in Redis. The token pays the full delta.
-func settlePaired(delta int64, token *SettlementToken, walletID int, applyFunding func(*gorm.DB) error, credit *int) error {
+// The wallet transaction may reduce the charge for delivered usage.
+// Only the cash delta is reflected in Redis. The token pays only the posted delta.
+func settlePaired(delta int64, token *SettlementToken, walletID int, applyFunding func(*gorm.DB) error, wallet *WalletSettlement) error {
 	if token != nil && (token.ID <= 0 || delta < -common.MaxQuota || delta > common.MaxQuota) {
 		return errors.New("invalid token settlement")
 	}
@@ -148,6 +148,7 @@ func settlePaired(delta int64, token *SettlementToken, walletID int, applyFundin
 	var userGeneration *string
 	var tokenGeneration string
 	// Never send a paired adjustment to two independent batch queues.
+	requestedDelta := delta
 	for attempt := range 2 {
 		tokenWriteFailed := false
 		err := settlementTransaction(func(tx *gorm.DB) error {
@@ -162,6 +163,9 @@ func settlePaired(delta int64, token *SettlementToken, walletID int, applyFundin
 			}
 			if err != nil {
 				return err
+			}
+			if wallet != nil {
+				delta = requestedDelta - int64(wallet.Uncollected)
 			}
 			if token != nil && delta != 0 {
 				// Soft deletion during an in-flight request must not cancel
@@ -190,8 +194,8 @@ func settlePaired(delta int64, token *SettlementToken, walletID int, applyFundin
 	// that may include reservations from other requests or other instances.
 	ctx := context.Background()
 	cashDelta := -delta
-	if credit != nil {
-		cashDelta += int64(*credit)
+	if wallet != nil {
+		cashDelta += int64(wallet.Credit)
 	}
 	if userGeneration != nil {
 		if err := common.RDB.Eval(ctx, settleWalletCacheScript,

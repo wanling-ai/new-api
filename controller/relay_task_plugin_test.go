@@ -981,20 +981,21 @@ func TestCreditStreamDisconnectAfterAcceptancePersistsTaskAndCharge(t *testing.T
 	stored, err := model.GetUserCreditBalance(user.Id)
 	require.NoError(t, err)
 	require.Equal(t, 100, stored.CreditUsed)
-	require.Equal(t, -30, stored.Quota)
-	require.Equal(t, 130, stored.UsedQuota)
+	require.Equal(t, 0, stored.Quota)
+	require.Equal(t, 100, stored.UsedQuota)
 	var task model.Task
 	require.NoError(t, db.First(&task, outcome.Task.ID).Error)
 	require.Equal(t, 100, task.PrivateData.CreditConsumed)
-	require.Equal(t, 130, task.Quota)
+	require.Equal(t, 100, task.Quota)
 	var log model.Log
 	require.NoError(t, db.Where("user_id = ? AND type = ?", user.Id, model.LogTypeConsume).Take(&log).Error)
-	require.Equal(t, 130, log.Quota)
+	require.Equal(t, 100, log.Quota)
 	require.Equal(t, 100, log.CreditConsumed)
 	var usage model.CustomerBillEvent
 	require.NoError(t, db.Where("user_id = ? AND kind = ?", user.Id, "charge").Take(&usage).Error)
-	require.EqualValues(t, 130, usage.Quota)
+	require.EqualValues(t, 100, usage.Quota)
 	require.EqualValues(t, 100, usage.RemainingQuota)
+	require.Equal(t, 30, info.UncollectedQuota)
 }
 
 // 令牌预扣失败属于本机校验拒绝：不发起上游请求、不触发重试、不归因成上游响应，也不写渠道错误日志或触发渠道自动禁用。

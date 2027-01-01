@@ -37,11 +37,16 @@ func (s *BillingSession) InsertWalletTask(ctx context.Context, task *model.Task,
 	if s.relayInfo.IsPlayground {
 		task.PrivateData.TokenId = 0
 	}
+	requested := task.Quota
 	if err := task.InsertWithWalletSettlement(ctx, wallet.consumed, s.tokenConsumed, s.relayInfo.TokenKey, omitColumns...); err != nil {
 		if errors.Is(err, model.ErrWalletCommitUncertain) {
 			s.fundingErr = err
 		}
 		return err
+	}
+	if task.Quota < requested {
+		s.relayInfo.UncollectedQuota = requested - task.Quota
+		s.relayInfo.PriceData.Quota = task.Quota
 	}
 	s.relayInfo.CreditConsumed = task.PrivateData.CreditConsumed
 	s.fundingSettled = true
@@ -76,6 +81,9 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model
 		}
 	}
 	other := TaskConsumptionOther(c, info, task)
+	if info.UncollectedQuota > 0 {
+		other.SetAdmin("credit_limit_shortfall", info.UncollectedQuota)
+	}
 	var cost *model.TaskCostSnapshot
 	if task != nil && task.PrivateData.BillingContext != nil {
 		cost = task.PrivateData.BillingContext.CostSnapshot
@@ -446,7 +454,13 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 		return
 	}
 
-	// 调整令牌额度
+	// Only the posted share may be charged to the token or refunded later.
+	shortfall := 0
+	if quotaDelta > 0 && !taskIsSubscription(task) && task.ID > 0 {
+		shortfall = task.PrivateData.CreditShortfall
+		quotaDelta -= shortfall
+		actualQuota -= shortfall
+	}
 	taskAdjustTokenQuota(ctx, task, quotaDelta)
 
 	if task.Quota != actualQuota {
@@ -462,7 +476,7 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 
 	var logType int
 	var logQuota int
-	if quotaDelta > 0 {
+	if quotaDelta > 0 || shortfall > 0 {
 		logType = model.LogTypeConsume
 		logQuota = quotaDelta
 	} else {
@@ -473,6 +487,9 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 	other.SetPublic("task_id", task.TaskID)
 	other.SetPublic("pre_consumed_quota", preConsumedQuota)
 	other.SetPublic("actual_quota", actualQuota)
+	if shortfall > 0 {
+		other.SetAdmin("credit_limit_shortfall", shortfall)
+	}
 	for _, clamp := range clamps {
 		attachQuotaSaturationToOther(other, clamp)
 	}
@@ -489,7 +506,7 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 		Group:          task.Group,
 		Other:          other,
 		NodeName:       task.PrivateData.NodeName,
-		StandardQuota:  taskStandardQuota(task, logQuota, actualQuota),
+		StandardQuota:  taskStandardQuota(task, logQuota+shortfall, actualQuota+shortfall),
 	})
 }
 

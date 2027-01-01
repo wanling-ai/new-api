@@ -110,6 +110,7 @@ func (s *BillingSession) settle(actualQuota int, usage *model.CustomerBillUsage)
 		err = wallet.settle(delta, token, facts...)
 		if err == nil {
 			s.relayInfo.CreditConsumed = wallet.creditConsumed
+			s.relayInfo.UncollectedQuota = wallet.uncollected
 		}
 	} else if delta != 0 {
 		err = s.funding.Settle(delta, token)
@@ -446,9 +447,23 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 				types.ErrorCodeInsufficientUserQuota, http.StatusForbidden,
 				types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
 		}
-		if available < preConsumedQuota {
+		// Reserve the requested output budget as well as the prompt for
+		// credit-funded chat. Keep subscription fallback at its own price.
+		walletHold := preConsumedQuota
+		price := relayInfo.PriceData
+		if hasCredit && !price.UsePrice && !price.FreeModel && relayInfo.TieredBillingSnapshot == nil {
+			if req, ok := relayInfo.Request.(*dto.GeneralOpenAIRequest); ok && req != nil && req.GetMaxTokens() > 0 {
+				output := float64(req.GetMaxTokens()) * price.ModelRatio * price.CompletionRatio * price.GroupRatioInfo.GroupRatio
+				hold, err := common.QuotaFromFloatStrict(float64(preConsumedQuota) + output)
+				if err != nil {
+					return nil, types.NewError(err, types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
+				}
+				walletHold = max(walletHold, hold)
+			}
+		}
+		if available < walletHold {
 			return nil, types.NewErrorWithStatusCode(
-				errors.New(i18n.T(c, i18n.MsgQuotaPreConsumeInsufficient, map[string]any{"Remaining": logger.FormatQuota(available), "Required": logger.FormatQuota(preConsumedQuota)})),
+				errors.New(i18n.T(c, i18n.MsgQuotaPreConsumeInsufficient, map[string]any{"Remaining": logger.FormatQuota(available), "Required": logger.FormatQuota(walletHold)})),
 				types.ErrorCodeInsufficientUserQuota, http.StatusForbidden,
 				types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
 		}
@@ -460,7 +475,7 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 			funding:   &WalletFunding{userId: relayInfo.UserId},
 			lang:      i18n.StatedLang(c),
 		}
-		if apiErr := session.preConsume(c, preConsumedQuota); apiErr != nil {
+		if apiErr := session.preConsume(c, walletHold); apiErr != nil {
 			return nil, apiErr
 		}
 

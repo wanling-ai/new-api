@@ -1903,7 +1903,7 @@ func TestTaskRefundAfterCreditSettlement(t *testing.T) {
 	}
 }
 
-func TestRecalculateTopUpChargeSettlesOverdraft(t *testing.T) {
+func TestRecalculateTopUpChargeCapsCredit(t *testing.T) {
 	truncate(t)
 	const uid = 9701
 	seedUser(t, uid, 0)
@@ -1917,10 +1917,13 @@ func TestRecalculateTopUpChargeSettlesOverdraft(t *testing.T) {
 	u, err := model.GetUserCreditBalance(uid)
 	require.NoError(t, err)
 	require.Equal(t, 1300, u.CreditUsed)
-	require.Equal(t, -200, u.Quota)
+	require.Zero(t, u.Quota)
+	require.Equal(t, 1300, task.Quota)
+	require.Equal(t, 200, task.PrivateData.CreditShortfall)
 	require.Equal(t, 1300, task.PrivateData.CreditConsumed)
 	log := getLastLog(t)
-	require.Equal(t, 500, log.Quota)
+	require.Equal(t, 300, log.Quota)
+	require.Equal(t, new(500), log.StandardQuota)
 	require.Equal(t, 300, log.CreditConsumed)
 }
 

@@ -794,17 +794,16 @@ func TestEnterpriseCreditGrantPurchaseAndFailedTask(t *testing.T) {
 	require.False(t, grant(common.RoleAdminUser, 149, "CR-2"))
 	_, err = bill("over-limit", 851, &second)
 	require.Error(t, err)
-	// The final cost exceeds all available funding. Post the full amount already
-	// delivered, converting only the credit covered by the account limit.
+	// Only the posted portion may be refunded after a later repayment.
 	require.NoError(t, service.SettleBilling(ctx, info, 1350))
-	check(-150, 1000, 0)
+	check(0, 1000, 0)
 	var usage model.CustomerBillEvent
 	require.NoError(t, db.Where("user_id = ? AND kind = ?", customer.Id, "charge").First(&usage).Error)
-	require.EqualValues(t, 1350, usage.Quota)
+	require.EqualValues(t, 1200, usage.Quota)
 	require.EqualValues(t, 1000, info.CreditConsumed)
-	_, err = bill("after-overdraft", 1, &second)
+	_, err = bill("after-limit", 1, &second)
 	require.Error(t, err)
-	task := model.Task{UserId: customer.Id, TaskID: "task-credit", Quota: 1350, Status: model.TaskStatusFailure,
+	task := model.Task{UserId: customer.Id, TaskID: "task-credit", Quota: int(usage.Quota), Status: model.TaskStatusFailure,
 		PrivateData: model.TaskPrivateData{BillingSource: info.BillingSource, TokenId: first.Id, CreditConsumed: info.CreditConsumed}}
 	require.NoError(t, task.Insert())
 	oldUnit := common.QuotaPerUnit
@@ -822,9 +821,9 @@ func TestEnterpriseCreditGrantPurchaseAndFailedTask(t *testing.T) {
 		require.True(t, done)
 	}
 	buy("paid-90", 100, 90)
-	check(-150, 900, 100)
+	check(0, 900, 100)
 	buy("paid-1100", 1100, 1100)
-	check(50, 0, 1000)
+	check(200, 0, 1000)
 	require.True(t, service.RefundTaskQuota(ctx, &task, "failed"))
 	check(1400, 0, 1000)
 	require.NoError(t, db.First(&first, first.Id).Error)

@@ -167,8 +167,9 @@ type RelayInfo struct {
 	ForcePreConsume      bool
 	// BillingSource indicates whether this request is billed from wallet quota or subscription.
 	// "" or "wallet" => wallet; "subscription" => subscription
-	BillingSource  string
-	CreditConsumed int // Part of the posted charge moved to credit_used.
+	BillingSource    string
+	UncollectedQuota int // Delivered amount above the credit ceiling, excluded from customer charges.
+	CreditConsumed   int // Part of the posted charge moved to credit_used.
 
 	// SubscriptionId is the user_subscriptions.id used when BillingSource == "subscription"
 	SubscriptionId int

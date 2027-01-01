@@ -75,3 +75,34 @@ func TestQAAtomicCreditAndBill(t *testing.T) {
 		check(0, 40, 950, 1)
 	}
 }
+
+func TestQAAtomicHardCreditCeiling(t *testing.T) {
+	truncate(t)
+	ctx, info := openCreditTestSession(t, 30)
+	other, err := model.TryReserveUserQuota(info.UserId, 50)
+	require.NoError(t, err)
+	require.True(t, other)
+	require.ErrorIs(t, model.ReserveDeliveredUserQuota(info.UserId, 21), model.ErrLegacyQuotaInsufficient)
+	fact := model.CustomerBillUsage{Reference: "overlap-cap"}
+	require.NoError(t, model.DB.Exec("CREATE TRIGGER capped_write BEFORE UPDATE ON tokens BEGIN SELECT RAISE(ABORT,'rollback capped charge'); END").Error)
+	t.Cleanup(func() { model.DB.Exec("DROP TRIGGER IF EXISTS capped_write") })
+	require.Error(t, SettleBilling(ctx, info, 130, fact))
+	require.Equal(t, 220, getTokenRemainQuota(t, info.TokenId))
+	require.NoError(t, model.DB.Exec("DROP TRIGGER capped_write").Error)
+	for range 2 {
+		require.NoError(t, SettleBilling(ctx, info, 130, fact))
+	}
+	require.Equal(t, 80, info.UncollectedQuota)
+	require.Equal(t, 200, getTokenRemainQuota(t, info.TokenId))
+	var event model.CustomerBillEvent
+	require.NoError(t, model.DB.Where("user_id=? AND reference=?", info.UserId, fact.Reference).Take(&event).Error)
+	require.EqualValues(t, 50, event.Quota)
+	require.Zero(t, event.WalletDebtQuota)
+	_, err = model.SettleWalletQuota(info.UserId, 50, 50)
+	require.NoError(t, err)
+	var u model.User
+	require.NoError(t, model.DB.First(&u, info.UserId).Error)
+	require.Zero(t, u.Quota)
+	require.Zero(t, u.WalletReservedQuota)
+	require.Equal(t, 100, u.CreditUsed)
+}

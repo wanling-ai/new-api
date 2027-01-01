@@ -114,10 +114,11 @@ func (m Properties) Value() (driver.Value, error) {
 }
 
 type TaskPrivateData struct {
-	CreditConsumed int    `json:"credit_consumed,omitempty"`
-	Key            string `json:"key,omitempty"`
-	UpstreamTaskID string `json:"upstream_task_id,omitempty"` // 上游真实 task ID
-	ResultURL      string `json:"result_url,omitempty"`       // 任务成功后的结果 URL（视频地址等）
+	CreditShortfall int    `json:"credit_shortfall,omitempty"`
+	CreditConsumed  int    `json:"credit_consumed,omitempty"`
+	Key             string `json:"key,omitempty"`
+	UpstreamTaskID  string `json:"upstream_task_id,omitempty"` // 上游真实 task ID
+	ResultURL       string `json:"result_url,omitempty"`       // 任务成功后的结果 URL（视频地址等）
 	// Execution records safe, immutable request provenance. It lives next to
 	// other private task state so public task DTOs cannot expose it by accident.
 	Execution *TaskExecutionSnapshot `json:"execution,omitempty"`
@@ -278,7 +279,7 @@ func (p TaskPrivateData) Value() (driver.Value, error) {
 		// The submit presenter and report still have the in-memory result.
 		p.ResultURL = ""
 	}
-	if p.CreditConsumed == 0 && p.Key == "" && p.UpstreamTaskID == "" && p.ResultURL == "" &&
+	if p.CreditShortfall == 0 && p.CreditConsumed == 0 && p.Key == "" && p.UpstreamTaskID == "" && p.ResultURL == "" &&
 		p.Execution == nil && p.BillingSource == "" && p.SubscriptionId == 0 &&
 		p.TokenId == 0 && p.NodeName == "" && p.BillingContext == nil &&
 		!p.ResponsesBackground && len(p.PluginState) == 0 && p.PollFailures == 0 &&
@@ -628,12 +629,16 @@ func (t *Task) UpdateQuota() error {
 // together. Polling starts as soon as a task row exists.
 func (t *Task) InsertWithWalletSettlement(ctx context.Context, prepaid, tokenReserved int, tokenKey string, omitColumns ...string) error {
 	tokenID := t.PrivateData.TokenId
-	tokenDelta := t.Quota - tokenReserved
+	requested := t.Quota
+	var tokenDelta int
 	err := walletTransaction(DB.WithContext(ctx), func(tx *gorm.DB) error {
-		credit, err := settleWalletQuotaTx(tx, t.UserId, prepaid, t.Quota, false, t.CustomerBillUsage())
+		var posted WalletSettlement
+		credit, err := applyWalletCharge(tx, t.UserId, prepaid, requested, false, &posted, t.CustomerBillUsage())
 		if err != nil {
 			return err
 		}
+		t.Quota = requested - posted.Uncollected
+		tokenDelta = t.Quota - tokenReserved
 		t.PrivateData.CreditConsumed = credit
 		// Credit charges always produce a consume log, even if repaid before a refund.
 		if bc := t.PrivateData.BillingContext; credit != 0 && bc != nil && bc.CostSnapshot != nil {
@@ -648,6 +653,7 @@ func (t *Task) InsertWithWalletSettlement(ctx context.Context, prepaid, tokenRes
 	})
 	if err != nil {
 		t.PrivateData.CreditConsumed = 0
+		t.Quota = requested
 		return err
 	}
 	syncWalletQuotaCache(t.UserId, prepaid-t.Quota+t.PrivateData.CreditConsumed, "task settlement")

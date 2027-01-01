@@ -1938,7 +1938,7 @@ func TestDeliveredToolSurchargeDebitsWalletWithoutPrecharge(t *testing.T) {
 		limit, cash, outstanding int
 	}{
 		{name: "prepaid wallet", cash: -4000},
-		{name: "credit wallet", limit: 2500, cash: -1500, outstanding: 2500},
+		{name: "credit wallet", limit: 2500, cash: 0, outstanding: 2500},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			truncate(t)
@@ -1963,12 +1963,14 @@ func TestDeliveredToolSurchargeDebitsWalletWithoutPrecharge(t *testing.T) {
 			require.NoError(t, err)
 			var log model.Log
 			require.NoError(t, model.LOG_DB.Where("user_id = ? AND type = ?", id, model.LogTypeConsume).Last(&log).Error)
-			require.Equal(t, 5000, log.Quota)
+			charged := 1000 - tc.cash + tc.outstanding
+			require.Equal(t, charged, log.Quota)
+			require.Equal(t, new(5000), log.StandardQuota)
 			require.Equal(t, tc.cash, balance.Quota)
 			require.Equal(t, tc.outstanding, balance.CreditUsed)
 			require.Equal(t, tc.outstanding, log.CreditConsumed)
-			require.Equal(t, 5000, balance.UsedQuota)
-			require.Equal(t, 5000, getTokenRemainQuota(t, id))
+			require.Equal(t, charged, balance.UsedQuota)
+			require.Equal(t, 10000-charged, getTokenRemainQuota(t, id))
 		})
 	}
 }
@@ -2465,7 +2467,7 @@ func TestCreditWalletBillsActualTextUsage(t *testing.T) {
 	}{
 		{"lower than estimate", 50, 0, 50},
 		{"matches estimate", 80, 0, 80},
-		{"exceeds remaining credit", 130, -30, 100},
+		{"exceeds remaining credit", 130, 0, 100},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			truncate(t)
@@ -2481,13 +2483,15 @@ func TestCreditWalletBillsActualTextUsage(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tc.cash, user.Quota)
 			assert.Equal(t, tc.credit, user.CreditUsed)
-			assert.Equal(t, tc.actual, user.UsedQuota)
-			assert.Equal(t, 250-tc.actual, getTokenRemainQuota(t, info.TokenId))
+			assert.Equal(t, tc.credit, user.UsedQuota)
+			assert.Equal(t, 250-tc.credit, getTokenRemainQuota(t, info.TokenId))
 			log := getLastLog(t)
 			require.NotNil(t, log)
-			assert.Equal(t, tc.actual, log.Quota)
+			assert.Equal(t, tc.credit, log.Quota)
 			assert.Equal(t, tc.credit, log.CreditConsumed)
-			if tc.cash < 0 {
+			if tc.actual > tc.credit {
+				require.Equal(t, 30, info.UncollectedQuota)
+				require.Equal(t, new(tc.actual), log.StandardQuota)
 				_, denied := NewBillingSession(ctx, info, 1)
 				require.NotNil(t, denied)
 				assert.Equal(t, types.ErrorCodeInsufficientUserQuota, denied.GetErrorCode())
@@ -2519,16 +2523,16 @@ func TestCreditWalletRealtimeReservesCumulativeUsage(t *testing.T) {
 	PostWssConsumeQuota(ctx, info, info.UpstreamModelName, usage(130), nil)
 	user, err := model.GetUserCreditBalance(info.UserId)
 	require.NoError(t, err)
-	assert.Equal(t, -30, user.Quota)
+	assert.Equal(t, 0, user.Quota)
 	assert.Equal(t, 100, user.CreditUsed)
-	assert.Equal(t, 120, getTokenRemainQuota(t, info.TokenId))
+	assert.Equal(t, 150, getTokenRemainQuota(t, info.TokenId))
 	log := getLastLog(t)
 	require.NotNil(t, log)
-	assert.Equal(t, 130, log.Quota)
+	assert.Equal(t, 100, log.Quota)
 	assert.Equal(t, 100, log.CreditConsumed)
 }
 
-func TestCreditViolationFeeWaitsForRefundAndChargesExcess(t *testing.T) {
+func TestCreditViolationFeeWaitsForRefundAndCapsCharge(t *testing.T) {
 	truncate(t)
 	ctx, info := openCreditTestSession(t, 80)
 	settings := model_setting.GetGrokSettings()
@@ -2541,12 +2545,12 @@ func TestCreditViolationFeeWaitsForRefundAndChargesExcess(t *testing.T) {
 	require.True(t, ChargeViolationFeeIfNeeded(ctx, info, rejected))
 	user, err := model.GetUserCreditBalance(info.UserId)
 	require.NoError(t, err)
-	assert.Equal(t, -30, user.Quota)
+	assert.Equal(t, 0, user.Quota)
 	assert.Equal(t, 100, user.CreditUsed)
-	assert.Equal(t, 120, getTokenRemainQuota(t, info.TokenId))
+	assert.Equal(t, 150, getTokenRemainQuota(t, info.TokenId))
 	log := getLastLog(t)
 	require.NotNil(t, log)
-	assert.Equal(t, 130, log.Quota)
+	assert.Equal(t, 100, log.Quota)
 	assert.Equal(t, 100, log.CreditConsumed)
 }
 
